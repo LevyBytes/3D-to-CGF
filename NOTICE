@@ -1,5 +1,10 @@
 Copyright 2026 LevyBytes - David Levy
 
+This program rests on years of work by Markemp on Cryengine Converter
+(https://github.com/Markemp/Cryengine-Converter), whose reading guided its development: the
+chunk container and its headers, the #ivo variant and its geometry. No code is copied or
+translated from it.
+
 Format knowledge (animation data, packed archive extra fields and encryption flag) and the
 compare view's starting code come from StarBreaker by Diogo Trindade, MIT licence; see
 app/THIRD_PARTY/StarBreaker-LICENSE.txt. The program reads the archive key from the user's own

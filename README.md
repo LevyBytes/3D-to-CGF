@@ -10,6 +10,10 @@ This is early work. Today it converts a Wavefront OBJ, binary glTF or `.blend` m
 skinned mesh with its material file, textures and animation, reads and checks existing
 files, exports them to glTF, and shows source and result side by side in a window.
 
+<p align="center"><img src=".github/readme-example.png" width="900" alt="The 3D to CGF window comparing Master Chief: the source model on the left and the converted .skin on the right, each with 39,251 vertices and 54,669 triangles"></p>
+
+<p align="center"><em>Halo Infinite © Microsoft Corporation. This screenshot was created under Microsoft's "<a href="https://www.xbox.com/en-US/developers/rules">Game Content Usage Rules</a>" using assets from Halo Infinite, and it is not endorsed by or affiliated with Microsoft.</em></p>
+
 ## Download
 
 Download `3dtocgf.exe` for Windows (64 bit) from the
@@ -530,8 +534,14 @@ not current.
 
 ## Acknowledgements
 
-Knowledge of these formats comes in large part from reading
-[StarBreaker](https://github.com/diogotr7/StarBreaker) by Diogo Trindade (MIT licence),
-above all the layout of animation data and of packed archives (their extra fields and
-encryption flag). The key of encrypted entries is read from your own copy of StarBreaker's
-source (see `--key-from`), not kept in this repository.
+This project rests on years of work by Markemp on
+[Cryengine Converter](https://github.com/Markemp/Cryengine-Converter), the long-standing
+converter for these formats, which I have depended on for years. Reading it guided this
+project's development: the chunk container and its headers, the `#ivo` variant and the
+geometry it holds. No code is copied or translated from it (it is under the GPL, version 2).
+
+Knowledge of these formats also comes in large part from reading
+[StarBreaker](https://github.com/diogotr7/StarBreaker) by Diogo Trindade (MIT licence), which
+itself builds on Cryengine Converter, above all the layout of animation data and of packed
+archives (their extra fields and encryption flag). The key of encrypted entries is read from
+your own copy of StarBreaker's source (see `--key-from`), not kept in this repository.
