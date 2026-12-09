@@ -1,0 +1,6 @@
+Copyright 2026 LevyBytes - David Levy
+
+Format knowledge (animation data, packed archive extra fields and encryption flag) and the
+compare view's starting code come from StarBreaker by Diogo Trindade, MIT licence; see
+app/THIRD_PARTY/StarBreaker-LICENSE.txt. The program reads the archive key from the user's own
+copy of StarBreaker's source; the key is not part of this program.

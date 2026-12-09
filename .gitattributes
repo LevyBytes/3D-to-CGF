@@ -1,0 +1,7 @@
+# Every text file is stored and checked out with LF line endings.
+* text=auto eol=lf
+
+# Pictures are not text.
+*.png binary
+*.ico binary
+*.icns binary

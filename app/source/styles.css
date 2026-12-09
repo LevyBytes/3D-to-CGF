@@ -1,0 +1,352 @@
+:root {
+  color-scheme: dark;
+  --bg: #1a1a1a;
+  --panel: rgba(24, 24, 24, 0.82);
+  --line: rgba(255, 255, 255, 0.16);
+  /* Edges of buttons, fields and lists: at least 3:1 against the panel (WCAG 1.4.11). */
+  --edge: #707070;
+  --text: #e8e8e8;
+  --dim: #9a9a9a;
+  --accent: #7fb2ff;
+  --danger: #ff8a80;
+  font-family: "Segoe UI", system-ui, sans-serif;
+  font-size: 14px;
+}
+
+html,
+body,
+#root {
+  margin: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: var(--bg);
+  color: var(--text);
+}
+
+/* The 3D view is the window; everything else floats on top of it. */
+.view {
+  position: fixed;
+  inset: 0;
+}
+
+.view canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.bar {
+  flex-wrap: wrap;
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  padding: 8px 12px;
+  background: var(--panel);
+  border-bottom: 1px solid var(--line);
+  backdrop-filter: blur(8px);
+}
+
+.bar button {
+  font: inherit;
+  color: var(--text);
+  background: rgba(255, 255, 255, 0.08);
+  border: 1px solid var(--edge);
+  border-radius: 6px;
+  padding: 5px 12px;
+  cursor: pointer;
+  /* Buttons keep their one line; the status text gives way instead. */
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.bar button:hover {
+  background: rgba(255, 255, 255, 0.16);
+}
+
+.bar button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.bar button:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.bar select,
+.sheet select {
+  font: inherit;
+  color: var(--text);
+  background: #2a2a2a;
+  border: 1px solid var(--edge);
+  border-radius: 6px;
+  padding: 4px 8px;
+  max-width: 32vw;
+}
+
+/* The convert form and the warnings list hang below the bar. */
+.sheet {
+  position: fixed;
+  /* Below the bar, however many lines it takes; the page measures it. */
+  top: calc(var(--bar-height, 44px) + 8px);
+  left: 12px;
+  width: min(560px, calc(100vw - 24px));
+  max-height: calc(100vh - 140px);
+  overflow: auto;
+  margin: 0;
+  padding: 12px;
+  box-sizing: border-box;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  backdrop-filter: blur(8px);
+}
+
+.sheet .row {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  min-height: 34px;
+}
+
+/* The form's buttons stay in sight at its foot, however long the form. */
+.sheet .row.end {
+  justify-content: flex-end;
+  position: sticky;
+  bottom: -12px;
+  margin: 8px -12px -12px;
+  padding: 8px 12px 12px;
+  background: #1b1b1b;
+  border-top: 1px solid var(--line);
+}
+
+.sheet .name {
+  flex: 0 0 110px;
+  color: var(--dim);
+}
+
+.sheet .value {
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sheet select {
+  flex: 1;
+  max-width: none;
+}
+
+.sheet input[type="text"] {
+  flex: 1;
+  font: inherit;
+  color: var(--text);
+  background: #2a2a2a;
+  border: 1px solid var(--edge);
+  border-radius: 6px;
+  padding: 5px 8px;
+  min-width: 0;
+}
+
+.sheet input[type="text"]:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.sheet button {
+  font: inherit;
+  color: var(--text);
+  background: rgba(255, 255, 255, 0.08);
+  border: 1px solid var(--edge);
+  border-radius: 6px;
+  padding: 5px 12px;
+  cursor: pointer;
+}
+
+.sheet button:hover {
+  background: rgba(255, 255, 255, 0.16);
+}
+
+.sheet button.primary {
+  background: #2f5fa8;
+  border-color: #4a7fd0;
+}
+
+.sheet button:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.sheet button:focus-visible,
+.sheet select:focus-visible,
+.bar select:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.sheet.tools {
+  width: min(760px, calc(100vw - 24px));
+  max-height: calc(100vh - 64px);
+}
+
+.sheet.tools .name {
+  flex-basis: 150px;
+}
+
+.sheet .about {
+  margin: 4px 0 8px;
+  color: var(--dim);
+  line-height: 1.45;
+}
+
+.sheet .report {
+  margin: 8px 0 0;
+  padding: 8px;
+  max-height: 260px;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-size: 12px;
+  background: #1c1c1c;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+}
+
+.sheet .report.error {
+  color: var(--danger);
+}
+
+.sheet.warnings {
+  padding-left: 28px;
+  color: var(--dim);
+  line-height: 1.5;
+}
+
+.bar .spacer {
+  flex: 1;
+}
+
+.bar .status {
+  min-width: 0;
+  flex: 0 1 auto;
+  color: var(--dim);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 50vw;
+}
+
+.bar .status.error {
+  color: var(--danger);
+}
+
+/* While a run goes on: the seconds it has taken, and a thin strip along the bar's foot. */
+.bar .elapsed {
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.bar .progress {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: -1px;
+  height: 2px;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.bar .progress::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 30%;
+  background: var(--accent);
+  animation: sweep 1.6s ease-in-out infinite;
+}
+
+@keyframes sweep {
+  from {
+    left: -30%;
+  }
+  to {
+    left: 100%;
+  }
+}
+
+/* Without motion the strip stands still, a full line. */
+@media (prefers-reduced-motion: reduce) {
+  .bar .progress::before {
+    animation: none;
+    left: 0;
+    width: 100%;
+  }
+}
+
+/* What a form still needs before its button can be pressed. */
+.sheet .hint {
+  flex: 1;
+  color: var(--dim);
+}
+
+.divider {
+  position: fixed;
+  top: 0;
+  bottom: 0;
+  left: 50%;
+  width: 1px;
+  background: var(--line);
+  pointer-events: none;
+}
+
+.label {
+  position: fixed;
+  bottom: 12px;
+  padding: 6px 10px;
+  max-width: 44vw;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  pointer-events: none;
+}
+
+.label.left {
+  left: 12px;
+}
+
+.label.right {
+  right: 12px;
+  text-align: right;
+}
+
+.label .title {
+  font-weight: 600;
+}
+
+.label .detail {
+  color: var(--dim);
+  font-size: 12px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.empty {
+  position: fixed;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--dim);
+  pointer-events: none;
+  text-align: center;
+  line-height: 1.6;
+}

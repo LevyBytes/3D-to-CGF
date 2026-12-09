@@ -1,0 +1,21 @@
+[package]
+name = "threedimensionstocgf"
+version = "0.1.0"
+edition = "2024"
+description = "Converter and conformance checker for #ivo mesh containers (.cgf and .cgfm)"
+license = "Apache-2.0"
+publish = false
+
+# The code lives in source/, not the usual src/. This package is the library: every
+# command, the MCP server and the formats. The program is one executable, 3dtocgf.exe, built
+# from app/src-tauri: the window with no arguments, the MCP server with `mcp`, and every
+# other command from the command line.
+[lib]
+path = "source/lib.rs"
+
+[dependencies]
+
+[workspace]
+members = [".", "app/src-tauri"]
+# The library builds and tests on its own; the program is built by naming its package.
+default-members = ["."]

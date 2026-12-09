@@ -1,0 +1,3 @@
+# The maintainer reviews every change: GitHub asks for this review on each pull request, and a
+# branch rule that requires code owner review makes it required before merging.
+* @LevyBytes

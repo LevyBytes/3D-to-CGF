@@ -1,0 +1,30 @@
+[package]
+name = "threedimensionstocgf-app"
+version = "0.1.0"
+edition = "2024"
+description = "3dtocgf, the one executable: the window, the MCP server and every command"
+license = "Apache-2.0"
+publish = false
+
+[[bin]]
+name = "3dtocgf"
+path = "source/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+threedimensionstocgf = { path = "../.." }
+
+# Pictures of the window on Linux are the web view's own snapshot, written as PNG by cairo;
+# the same versions the window library uses.
+[target.'cfg(target_os = "linux")'.dependencies]
+webkit2gtk = "3.1"
+cairo-rs = { version = "0.22", features = ["png"] }
+
+[features]
+# Serve the page from files built into the program instead of the development server.
+custom-protocol = ["tauri/custom-protocol"]

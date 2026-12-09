@@ -1,0 +1,77 @@
+name: Release
+
+# Run by hand on main (Actions, Release, Run workflow). It builds 3dtocgf.exe from main's commit,
+# runs the tests, checks that THIRD_PARTY_NOTICES.txt is current and that the program carries it,
+# and drafts a release tagged v<the version in Cargo.toml> with the program and its SHA-256. No
+# tag is pushed: publishing the draft, the maintainer's action, creates the tag.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    name: Build and check the Windows program
+    if: github.ref == 'refs/heads/main'
+    runs-on: windows-2025
+    timeout-minutes: 90
+    outputs:
+      tag: ${{ steps.package.outputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+      # The toolchain THIRD_PARTY_NOTICES.txt was made with: its last part is that toolchain's
+      # notices for the Rust standard library.
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install 1.100.0 --profile minimal --no-self-update
+          rustup default 1.100.0
+      - name: The window's page
+        working-directory: app
+        run: |
+          npm ci
+          npm run build
+      - name: Tests and notices
+        run: |
+          cargo test --locked
+          python scripts/notices.py check
+      - name: Build
+        run: cargo build --release --locked -p threedimensionstocgf-app --features custom-protocol
+      - name: Check and package
+        id: package
+        run: |
+          python scripts/release.py package target/release/3dtocgf.exe dist
+          "tag=$(python scripts/release.py tag)" >> $env:GITHUB_OUTPUT
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  draft:
+    name: Draft the release
+    needs: windows
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows
+          path: dist
+      - name: Draft the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.windows.outputs.tag }}
+        run: gh release create "$TAG" dist/3dtocgf.exe dist/SHA256SUMS.txt --draft --target "$GITHUB_SHA" --title "3D to CGF $TAG" --notes-file dist/RELEASE_NOTES.md

@@ -1,0 +1,42 @@
+# Build output.
+/target
+
+# Game files and files made from them never belong in this repository. Tests that need
+# them take a path to a local extract and skip when it is absent.
+*.cgf
+*.cgfm
+*.cga
+*.cgam
+*.skin
+*.skinm
+*.chr
+*.chrparams
+*.cdf
+*.dba
+*.caf
+*.aim
+*.bspace
+*.comb
+*.animevents
+*.adb
+*.mtl
+*.dds
+*.dds.*
+*.p4k
+*.glb
+*.gltf
+*.blend
+*.blend1
+
+# Secrets and local settings.
+.env
+.env.*
+*.pem
+*.key
+*.pfx
+
+# Logs and system clutter.
+*.log
+Thumbs.db
+desktop.ini
+.DS_Store
