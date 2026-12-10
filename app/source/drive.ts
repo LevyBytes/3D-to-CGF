@@ -94,7 +94,7 @@ function state() {
     clip: (document.querySelector('select[aria-label="Animation clip"]') as HTMLSelectElement | null)?.selectedOptions[0]?.textContent ?? null,
     form: sheet
       ? {
-          kind: sheet.classList.contains("tools") ? "tools" : "convert",
+          kind: sheet.classList.contains("tools") ? "tools" : sheet.classList.contains("open") ? "open" : "convert",
           about: sheet.querySelector(".about")?.textContent ?? "",
           needs: sheet.querySelector(".hint")?.textContent ?? "",
           fields: rows()
@@ -204,4 +204,6 @@ export function startDriving() {
       await invoke("ui_reply", { id, result });
     },
   };
+  // The program holds the MCP server's requests until the page can answer them.
+  invoke("ui_ready").catch(() => {});
 }

@@ -3,21 +3,129 @@
 //! One JSON-RPC message per line in, one per line out. Nothing here opens a network
 //! connection; the tools read and write only the paths they are given.
 
+use std::collections::HashSet;
 use std::io::{self, BufRead, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
+use std::time::Duration;
 
 use crate::json::{self, Value};
 use crate::report;
 use crate::tools;
 
-const VERSIONS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
+/// The protocol versions this server speaks, newest first.
+const VERSIONS: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 
-/// One argument: its name, its kind, and what it is. All arguments are text; the kind says
-/// what the text names, for a form to offer the right chooser:
-/// `file:<extensions>` a file to read, `save:<extension>` a file to write, `folder`,
-/// `path` (a file or a folder), `folders` or `files:<extensions>` (several, separated by ';'),
-/// and `text`.
+/// What a client is told about this server when it starts.
+const INSTRUCTIONS: &str = "3D to CGF reads, converts and checks #ivo mesh containers (.cgf, .cgfm, .cga, .skin, .skinm, .chr, .dba), binary XML (.mtl, .cdf, .chrparams), textures (.dds) and packs (.pak, .p4k). The usual way: list shows the collections of a .blend file; convert turns an .obj, a .glb or a .blend collection into a mesh with its material file and textures, then reads the result back and compares it with the source; inspect and round_trip check files that exist; export_glb writes any of them as binary glTF to look at. Every path is a file or folder on this computer, and each tool's annotations say whether it writes. Long runs report what they are doing as progress when the request carries a progress token. With --window, the ui_ tools drive the open window while a person watches it: ui_state describes it, ui_click presses its buttons (a button that opens a file chooser takes the path from answer), ui_set fills its fields.";
+
+/// One argument: its name, its kind, and what it is. Arguments are given as text, or as a
+/// number or yes/no where the kind says so; the kind says what the value names, for a form
+/// to offer the right chooser: `file:<extensions>` a file to read, `save:<extension>` a file
+/// to write, `folder`, `path` (a file or a folder), `folders` or `files:<extensions>`
+/// (several, separated by ';'), `text`, `number` (above zero), `whole` (a whole number from
+/// 1) and `yes` (yes or no).
 pub type Field = (&'static str, &'static str, &'static str);
+
+/// How a tool acts on what is around it, as MCP's tool annotations say it. Every tool works
+/// on files and folders of this computer only, so none reaches an open world.
+struct Hints {
+    /// Changes nothing.
+    read_only: bool,
+    /// May overwrite or remove what is there (only meaningful when not read only).
+    destructive: bool,
+    /// Calling it again with the same arguments changes nothing more.
+    idempotent: bool,
+}
+
+const READS: Hints = Hints { read_only: true, destructive: false, idempotent: true };
+/// Writes files, replacing any of the same name, the same way each time.
+const WRITES: Hints = Hints { read_only: false, destructive: true, idempotent: true };
+
+/// A tool's title for people, and its hints.
+fn about(name: &str) -> Option<(&'static str, Hints)> {
+    Some(match name {
+        "fit_clips" => ("Fit clips to a mesh", WRITES),
+        "author" => ("Make clips from key poses", WRITES),
+        "package" => ("Lay out converted files", WRITES),
+        "reshape" => ("Reshape a skeleton", WRITES),
+        "animation_folder" => ("Change animation folders", WRITES),
+        "animation_image" => ("Write the animation header image", WRITES),
+        "animation_database" => ("Add animation databases", WRITES),
+        "own_skeleton" => ("Give a character its own skeleton", WRITES),
+        "character_definition" => ("Write a character definition", WRITES),
+        "collisions" => ("Find names the archive holds", READS),
+        "pak_build" => ("Build a pack", WRITES),
+        "pak_add" => ("Add a file to a pack", WRITES),
+        "pak_remove" => ("Remove from a pack", WRITES),
+        "archive_list" => ("List an archive", READS),
+        "archive_extract" => ("Extract from an archive", WRITES),
+        "texture" => ("Texture to PNG", WRITES),
+        "inspect" => ("Inspect a mesh file", READS),
+        "round_trip" => ("Round-trip check", READS),
+        "list" => ("List a .blend file's collections", READS),
+        "convert" => ("Convert a model", WRITES),
+        "map_bones" => ("Guess a bone mapping", WRITES),
+        "export_glb" => ("Export as binary glTF", WRITES),
+        "xml" => ("Binary XML as text", READS),
+        "ui_state" => ("Describe the window", READS),
+        // A press can start a conversion, which writes files.
+        "ui_click" => ("Press a button", Hints { read_only: false, destructive: true, idempotent: false }),
+        "ui_set" => ("Fill a field", Hints { read_only: false, destructive: false, idempotent: true }),
+        "ui_key" => ("Press a key", Hints { read_only: false, destructive: false, idempotent: false }),
+        "ui_wait" => ("Wait for the window", READS),
+        // With output it writes the picture to a file.
+        "ui_screenshot" => ("Picture of the window", WRITES),
+        _ => return None,
+    })
+}
+
+/// The window tools whose answer describes the window, as `ui_state` does.
+const DESCRIBE_WINDOW: [&str; 5] = ["ui_state", "ui_click", "ui_set", "ui_key", "ui_wait"];
+
+/// What the window tools that describe the window answer with.
+fn window_schema() -> Value {
+    let t = |kind: &str| Value::object(vec![("type", Value::text(kind))]);
+    let either = |kinds: &[&str]| Value::object(vec![("type", Value::List(kinds.iter().map(|k| Value::text(*k)).collect()))]);
+    let button = Value::object(vec![("type", Value::text("object")), ("properties", Value::object(vec![("label", t("string")), ("enabled", t("boolean"))]))]);
+    let list_of = |item: Value| Value::object(vec![("type", Value::text("array")), ("items", item)]);
+    let side = Value::object(vec![("type", Value::List(vec![Value::text("object"), Value::text("null")])), ("properties", Value::object(vec![("title", t("string")), ("detail", t("string"))]))]);
+    Value::object(vec![
+        ("type", Value::text("object")),
+        (
+            "properties",
+            Value::object(vec![
+                ("busy", t("boolean")),
+                ("status", t("string")),
+                ("statusIsError", t("boolean")),
+                ("elapsed", either(&["string", "null"])),
+                ("bar", list_of(button)),
+                ("clip", either(&["string", "null"])),
+                ("form", either(&["object", "null"])),
+                ("report", either(&["object", "null"])),
+                ("warnings", list_of(either(&["string", "null"]))),
+                ("left", side.clone()),
+                ("right", side),
+                ("note", t("string")),
+                ("timedOut", t("boolean")),
+            ]),
+        ),
+        ("required", Value::List(["busy", "status", "statusIsError", "bar", "warnings", "left", "right"].iter().map(|k| Value::text(*k)).collect())),
+    ])
+}
+
+/// The schema of one argument.
+fn property_schema(kind: &str, what: &str) -> Value {
+    let mut schema = match kind {
+        "number" => vec![("type", Value::text("number")), ("exclusiveMinimum", Value::Number(0.0))],
+        "whole" => vec![("type", Value::text("integer")), ("minimum", Value::Number(1.0))],
+        "yes" => vec![("type", Value::text("boolean"))],
+        _ => vec![("type", Value::text("string"))],
+    };
+    schema.push(("description", Value::text(what)));
+    Value::object(schema)
+}
 
 /// The key of a large archive's encrypted entries, for every tool that reads entries from one.
 const KEY_FROM: Field = (
@@ -46,7 +154,7 @@ pub const TOOLS: [Tool; 23] = [
             ("output_folder", "folder", "The folder to write the fitted databases into."),
         ],
         optional: &[
-            ("scale", "text", "A factor the places bones move to are multiplied by, for a mesh on an enlarged skeleton, such as 1.139."),
+            ("scale", "number", "A factor the places bones move to are multiplied by, for a mesh on an enlarged skeleton, such as 1.139."),
             ("rename", "text", "from=to: clip paths that start with from start with to instead."),
             ("made_for", "file:chr", "The skeleton the clips were made for, when it is not the mesh's."),
             ("played_on", "file:chr", "The mesh's own full skeleton, when the mesh file holds only the bones it is bound to."),
@@ -82,7 +190,7 @@ pub const TOOLS: [Tool; 23] = [
         optional: &[
             ("animation_folder", "folder", "Animation databases made for that skeleton, to fit to the mesh."),
             ("animation_path", "text", "The path those databases have where they are used, such as Animations/Characters/Human/male. Needed with animation_folder."),
-            ("scale", "text", "The factor the enlarged files were made with, such as 1.139."),
+            ("scale", "number", "The factor the enlarged files were made with, such as 1.139."),
             ("archive", "file:p4k,img", "A .p4k archive (read only) or an Animations.img to start the animation header image from."),
             KEY_FROM,
         ],
@@ -177,7 +285,7 @@ pub const TOOLS: [Tool; 23] = [
         optional: &[
             ("prefix", "text", "A folder written before every name, such as Data, as the engine's mount point needs."),
             ("against", "file:p4k", "The game's large archive (read only), to refuse names it already holds."),
-            ("skip_held", "text", "yes: leave the files whose names the archive holds out of the pack and list them, instead of refusing."),
+            ("skip_held", "yes", "Yes: leave the files whose names the archive holds out of the pack and list them, instead of refusing."),
             KEY_FROM,
         ],
     },
@@ -203,7 +311,7 @@ pub const TOOLS: [Tool; 23] = [
         arguments: &[("archive", "file:p4k,pak,zip", "The archive or pack.")],
         optional: &[
             ("filter", "text", "Only names that contain this, such as objects/characters/x/."),
-            ("limit", "text", "At most this many lines; 500 when left out."),
+            ("limit", "whole", "At most this many lines, a whole number; 500 when left out."),
         ],
     },
     Tool {
@@ -250,7 +358,7 @@ pub const TOOLS: [Tool; 23] = [
             ("collection", "text", "The collection to take from a .blend file, as the list tool names it."),
             ("texture_folder", "text", "The folder the textures will sit in where the files are used, written before each texture's name in the material file."),
             ("layers", "folder", "A folder that holds a layer library (layer files under materials/layers); each textured material then becomes a layered material built from those layers."),
-            ("height", "text", "How tall the model should stand, in metres, as text such as 2.18. A static mesh is scaled to it; for a mesh moved onto a skeleton the scale factor is reported and a second set of files is written at that height on an enlarged copy of the skeleton."),
+            ("height", "number", "How tall the model should stand, in metres, such as 2.18. A static mesh is scaled to it; for a mesh moved onto a skeleton the scale factor is reported and a second set of files is written at that height on an enlarged copy of the skeleton."),
         ],
     },
     Tool {
@@ -293,11 +401,13 @@ fn tool_list(with_window: bool) -> Value {
                 .arguments
                 .iter()
                 .chain(tool.optional)
-                .map(|(name, _, what)| (*name, Value::object(vec![("type", Value::text("string")), ("description", Value::text(*what))])))
+                .map(|(name, kind, what)| (*name, property_schema(kind, what)))
                 .collect();
             let required = tool.arguments.iter().map(|(name, _, _)| Value::text(*name)).collect();
-            Value::object(vec![
+            let (title, hints) = about(tool.name).expect("every tool has a title and hints");
+            let mut entry = vec![
                 ("name", Value::text(tool.name)),
+                ("title", Value::text(title)),
                 ("description", Value::text(tool.description)),
                 (
                     "inputSchema",
@@ -305,9 +415,24 @@ fn tool_list(with_window: bool) -> Value {
                         ("type", Value::text("object")),
                         ("properties", Value::object(properties)),
                         ("required", Value::List(required)),
+                        // An argument the tool does not have is refused, not ignored.
+                        ("additionalProperties", Value::Bool(false)),
                     ]),
                 ),
-            ])
+            ];
+            if DESCRIBE_WINDOW.contains(&tool.name) {
+                entry.push(("outputSchema", window_schema()));
+            }
+            entry.push((
+                "annotations",
+                Value::object(vec![
+                    ("readOnlyHint", Value::Bool(hints.read_only)),
+                    ("destructiveHint", Value::Bool(hints.destructive)),
+                    ("idempotentHint", Value::Bool(hints.idempotent)),
+                    ("openWorldHint", Value::Bool(false)),
+                ]),
+            ));
+            Value::object(entry)
         })
         .collect();
     Value::object(vec![("tools", Value::List(tools))])
@@ -514,7 +639,7 @@ pub const WINDOW_TOOLS: [Tool; 6] = [
         optional: &[
             ("field", "text", "The field whose row holds the button, for buttons that several rows have (Choose…, File…, Folder…, Add…)."),
             ("answer", "path", "The file or folder to give the chooser the button opens, in place of the system's dialog."),
-            ("wait", "text", "yes: wait until the work the button starts has finished before answering."),
+            ("wait", "yes", "Yes: wait until the work the button starts has finished before answering."),
         ],
     },
     Tool {
@@ -536,7 +661,7 @@ pub const WINDOW_TOOLS: [Tool; 6] = [
         name: "ui_wait",
         description: "Wait until the window has finished its current work, then describe it.",
         arguments: &[],
-        optional: &[("seconds", "text", "How long to wait at most; 600 when left out.")],
+        optional: &[("seconds", "number", "How long to wait at most, in seconds; 600 when left out.")],
     },
     Tool {
         name: "ui_screenshot",
@@ -563,16 +688,97 @@ pub fn handle(message: &Value) -> Option<Value> {
     handle_with(message, None)
 }
 
-/// Answer one message, with the window's tools as well when a window is given.
+/// Answer one message, or a batch of them (a JSON array), with the window's tools as well when
+/// a window is given. A batch's answers come back together as an array, and a batch of
+/// notifications only gets none, as JSON-RPC 2.0 has it.
 pub fn handle_with(message: &Value, window: Option<&dyn Window>) -> Option<Value> {
+    match message {
+        Value::List(items) if items.is_empty() => Some(error(Value::Null, -32600, "an empty batch")),
+        Value::List(items) => {
+            let answers: Vec<Value> = items
+                .iter()
+                .filter_map(|item| match item {
+                    Value::Object(_) => handle_one(item, window),
+                    _ => Some(error(Value::Null, -32600, "a batch holds JSON objects only")),
+                })
+                .collect();
+            (!answers.is_empty()).then_some(Value::List(answers))
+        }
+        Value::Object(_) => handle_one(message, window),
+        _ => Some(error(Value::Null, -32600, "a message is a JSON object, or an array of them")),
+    }
+}
+
+/// A request's id as it must be: a string or a whole number.
+fn valid_id(id: &Value) -> bool {
+    match id {
+        Value::Text(_) => true,
+        Value::Number(n) => n.fract() == 0.0 && n.abs() < 9.0e15,
+        _ => false,
+    }
+}
+
+/// The arguments of a call to `tool`, checked: each must be one the tool has, and text.
+/// A number or a yes/no is taken as its text, and null as left out.
+fn checked_arguments(tool: &Tool, arguments: &Value) -> Result<Value, String> {
+    let Value::Object(members) = arguments else { return Err("the arguments must be a JSON object".into()) };
+    let mut checked = Vec::new();
+    for (key, value) in members {
+        if !tool.arguments.iter().chain(tool.optional).any(|(name, _, _)| name == key) {
+            let names: Vec<&str> = tool.arguments.iter().chain(tool.optional).map(|(name, _, _)| *name).collect();
+            let known = if names.is_empty() { "it takes none".to_string() } else { format!("it takes {}", names.join(", ")) };
+            return Err(format!("{} has no argument {key:?}; {known}", tool.name));
+        }
+        let text = match value {
+            Value::Text(text) => text.trim().to_string(),
+            Value::Number(_) => value.write(),
+            Value::Bool(yes) => (if *yes { "yes" } else { "no" }).to_string(),
+            Value::Null => continue,
+            Value::List(_) | Value::Object(_) => return Err(format!("{} takes {key:?} as text", tool.name)),
+        };
+        // A number or a yes/no is checked here, and given to the tool in one spelling.
+        let kind = tool.arguments.iter().chain(tool.optional).find(|(name, _, _)| name == key).map_or("text", |(_, kind, _)| *kind);
+        let text = match kind {
+            "number" => match text.parse::<f64>() {
+                Ok(n) if n > 0.0 && n.is_finite() => text,
+                _ => return Err(format!("{} takes {key:?} as a number above zero, such as 2.18", tool.name)),
+            },
+            "whole" => match text.parse::<u64>() {
+                Ok(n) if n >= 1 => text,
+                _ => return Err(format!("{} takes {key:?} as a whole number from 1", tool.name)),
+            },
+            "yes" => match text.to_ascii_lowercase().as_str() {
+                "yes" | "true" => "yes".to_string(),
+                "no" | "false" => "no".to_string(),
+                _ => return Err(format!("{} takes {key:?} as yes or no", tool.name)),
+            },
+            _ => text,
+        };
+        checked.push((key.clone(), Value::Text(text)));
+    }
+    Ok(Value::Object(checked))
+}
+
+/// Answer one message (a JSON object).
+fn handle_one(message: &Value, window: Option<&dyn Window>) -> Option<Value> {
     let id = message.get("id").cloned();
-    let method = message.get("method").and_then(Value::as_str);
-    let Some(method) = method else {
-        // An answer to something we never asked, or a malformed request.
-        return id.map(|id| error(id, -32600, "the message has no method"));
+    let Some(method) = message.get("method").and_then(Value::as_str) else {
+        // An answer from the client: JSON-RPC never answers one, and this server asks nothing.
+        if message.get("result").is_some() || message.get("error").is_some() {
+            return None;
+        }
+        return Some(error(id.filter(valid_id).unwrap_or(Value::Null), -32600, "the message has no method"));
     };
+    // A notification gets no answer.
     let id = id?;
-    let params = message.get("params").cloned().unwrap_or(Value::Object(Vec::new()));
+    if !valid_id(&id) {
+        return Some(error(Value::Null, -32600, "a request's id must be a string or a whole number, not null"));
+    }
+    let params = match message.get("params") {
+        None => Value::Object(Vec::new()),
+        Some(p @ Value::Object(_)) => p.clone(),
+        Some(_) => return Some(error(id, -32602, "params must be a JSON object")),
+    };
     let result = match method {
         "initialize" => {
             let asked = params.get("protocolVersion").and_then(Value::as_str).unwrap_or("");
@@ -582,22 +788,54 @@ pub fn handle_with(message: &Value, window: Option<&dyn Window>) -> Option<Value
                 ("capabilities", Value::object(vec![("tools", Value::Object(Vec::new()))])),
                 (
                     "serverInfo",
-                    Value::object(vec![("name", Value::text("3dtocgf")), ("version", Value::text(env!("CARGO_PKG_VERSION")))]),
+                    Value::object(vec![
+                        ("name", Value::text("3dtocgf")),
+                        ("title", Value::text("3D to CGF")),
+                        ("version", Value::text(env!("CARGO_PKG_VERSION"))),
+                        ("websiteUrl", Value::text("https://github.com/LevyBytes/3D-to-CGF")),
+                    ]),
                 ),
+                ("instructions", Value::text(INSTRUCTIONS)),
             ])
         }
         "ping" => Value::Object(Vec::new()),
+        // Every tool is listed at once, so no cursor this server could give exists.
+        "tools/list" if params.get("cursor").is_some() => return Some(error(id, -32602, "unknown cursor: every tool is listed at once")),
         "tools/list" => tool_list(window.is_some()),
         "tools/call" => {
-            let name = params.get("name").and_then(Value::as_str).unwrap_or("");
-            let arguments = params.get("arguments").cloned().unwrap_or(Value::Object(Vec::new()));
-            let answer = match window {
-                Some(w) if WINDOW_TOOLS.iter().any(|t| t.name == name) => w.call(name, &arguments),
-                _ => run_tool(name, &arguments).map(|text| vec![Content::Text(text)]),
+            // Not finding the tool, or a call that is not shaped as one, is a protocol error;
+            // what the tool itself refuses is a result with isError, for the caller to correct.
+            let Some(name) = params.get("name").and_then(Value::as_str) else {
+                return Some(error(id, -32602, "tools/call needs the tool's name as text"));
             };
-            let (content, failed) = match answer {
-                Ok(parts) => (parts, false),
-                Err(message) => (vec![Content::Text(message)], true),
+            let window_tool = window.and_then(|w| WINDOW_TOOLS.iter().find(|t| t.name == name).map(|t| (w, t)));
+            let Some(tool) = window_tool.map(|(_, t)| t).or_else(|| TOOLS.iter().find(|t| t.name == name)) else {
+                return Some(error(id, -32602, &format!("unknown tool: {name}")));
+            };
+            let arguments = match params.get("arguments") {
+                None => Value::Object(Vec::new()),
+                Some(a @ Value::Object(_)) => a.clone(),
+                Some(_) => return Some(error(id, -32602, "tools/call: arguments must be a JSON object")),
+            };
+            let answer = checked_arguments(tool, &arguments).and_then(|arguments| match window_tool {
+                Some((w, _)) => w.call(name, &arguments),
+                None => run_tool(name, &arguments).map(|text| vec![Content::Text(text)]),
+            });
+            // A tool with an output schema gives its answer as structured content as well,
+            // which must be the object the schema describes.
+            let answer = answer.and_then(|parts| {
+                if !DESCRIBE_WINDOW.contains(&name) {
+                    return Ok((parts, None));
+                }
+                let structured = match parts.first() {
+                    Some(Content::Text(text)) => json::parse(text).ok().filter(|v| matches!(v, Value::Object(_))),
+                    _ => None,
+                };
+                structured.map(|s| (parts, Some(s))).ok_or_else(|| "the window answered with something other than its description".to_string())
+            });
+            let (content, structured, failed) = match answer {
+                Ok((parts, structured)) => (parts, structured, false),
+                Err(message) => (vec![Content::Text(message)], None, true),
             };
             let content = content
                 .into_iter()
@@ -606,7 +844,12 @@ pub fn handle_with(message: &Value, window: Option<&dyn Window>) -> Option<Value
                     Content::Image(png) => Value::object(vec![("type", Value::text("image")), ("data", Value::text(base64(&png))), ("mimeType", Value::text("image/png"))]),
                 })
                 .collect();
-            Value::object(vec![("content", Value::List(content)), ("isError", Value::Bool(failed))])
+            let mut result = vec![("content", Value::List(content))];
+            if let Some(structured) = structured {
+                result.push(("structuredContent", structured));
+            }
+            result.push(("isError", Value::Bool(failed)));
+            Value::object(result)
         }
         _ => return Some(error(id, -32601, &format!("unknown method {method:?}"))),
     };
@@ -614,29 +857,129 @@ pub fn handle_with(message: &Value, window: Option<&dyn Window>) -> Option<Value
 }
 
 /// Serve until the input ends.
-pub fn serve(input: impl BufRead, output: impl Write) -> io::Result<()> {
+pub fn serve(input: impl BufRead, output: impl Write + Send) -> io::Result<()> {
     serve_with(input, output, None)
 }
 
-/// Serve until the input ends, with the window's tools as well when a window is given.
-pub fn serve_with(input: impl BufRead, mut output: impl Write, window: Option<&dyn Window>) -> io::Result<()> {
-    for line in input.lines() {
-        let line = line?;
-        // Some shells (Windows PowerShell 5.1) start piped text with a byte order mark.
-        let line = line.trim_start_matches('\u{feff}');
-        if line.trim().is_empty() {
+fn lock(set: &Mutex<HashSet<String>>) -> std::sync::MutexGuard<'_, HashSet<String>> {
+    set.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Send `notifications/progress` for one call with the library's progress line each time it
+/// changes, until `stopped` says the call has finished or was cancelled. The progress count
+/// rises by one with each notice; how much is left is not known.
+fn report_progress(token: &Value, stopped: impl Fn() -> bool, output: &Mutex<impl Write>) {
+    let (mut count, mut last) = (0u32, String::new());
+    let mut ticks = 0u32;
+    while !stopped() {
+        std::thread::sleep(Duration::from_millis(100));
+        ticks += 1;
+        if ticks % 5 != 0 {
             continue;
         }
-        let answer = match json::parse(&line) {
-            Ok(message) => handle_with(&message, window),
-            Err(e) => Some(error(Value::Null, -32700, &format!("not JSON: {e}"))),
-        };
-        if let Some(answer) = answer {
-            writeln!(output, "{}", answer.write())?;
-            output.flush()?;
+        let line = crate::progress::get();
+        if line.is_empty() || line == last || stopped() {
+            continue;
         }
+        count += 1;
+        let notice = Value::object(vec![
+            ("jsonrpc", Value::text("2.0")),
+            ("method", Value::text("notifications/progress")),
+            (
+                "params",
+                Value::object(vec![("progressToken", token.clone()), ("progress", Value::Number(count as f64)), ("message", Value::text(line.clone()))]),
+            ),
+        ]);
+        if send(output, &notice).is_err() {
+            return;
+        }
+        last = line;
     }
-    Ok(())
+}
+
+/// Write one answer as one line.
+fn send(output: &Mutex<impl Write>, answer: &Value) -> io::Result<()> {
+    let mut output = output.lock().unwrap_or_else(|e| e.into_inner());
+    writeln!(output, "{}", answer.write())?;
+    output.flush()
+}
+
+/// Serve until the input ends, with the window's tools as well when a window is given.
+///
+/// Tool calls, alone or in a batch, run on threads of their own beside the reading, so a
+/// ping, a list or a cancellation is answered at once while a long call works; answers may
+/// come back in a different order from the requests. A cancelled call cannot be stopped
+/// part way, but its answer is not sent. When the input ends, the calls still running finish
+/// before this returns, so no file is left half written.
+pub fn serve_with(input: impl BufRead, output: impl Write + Send, window: Option<&dyn Window>) -> io::Result<()> {
+    let output = Mutex::new(output);
+    // The ids of the tool calls running (as their JSON text), and of those cancelled.
+    let running: Mutex<HashSet<String>> = Mutex::new(HashSet::new());
+    let cancelled: Mutex<HashSet<String>> = Mutex::new(HashSet::new());
+    std::thread::scope(|scope| {
+        for line in input.lines() {
+            let line = line?;
+            // Some shells (Windows PowerShell 5.1) start piped text with a byte order mark.
+            let line = line.trim_start_matches('\u{feff}');
+            if line.trim().is_empty() {
+                continue;
+            }
+            let message = match json::parse(line) {
+                Ok(message) => message,
+                Err(e) => {
+                    send(&output, &error(Value::Null, -32700, &format!("not JSON: {e}")))?;
+                    continue;
+                }
+            };
+            let method = message.get("method").and_then(Value::as_str);
+            if method == Some("notifications/cancelled") {
+                // Only a call still running can be cancelled; any other is ignored.
+                if let Some(request) = message.get("params").and_then(|p| p.get("requestId")).map(Value::write) {
+                    if lock(&running).contains(&request) {
+                        lock(&cancelled).insert(request);
+                    }
+                }
+                continue;
+            }
+            let slow = matches!(message, Value::List(_)) || method == Some("tools/call");
+            if !slow {
+                if let Some(answer) = handle_with(&message, window) {
+                    send(&output, &answer)?;
+                }
+                continue;
+            }
+            let key = message.get("id").filter(|id| valid_id(id)).map(Value::write);
+            if let Some(key) = &key {
+                lock(&running).insert(key.clone());
+            }
+            // A call that carries a progress token is told what the work is doing as it goes.
+            let token = message.get("params").and_then(|p| p.get("_meta")).and_then(|m| m.get("progressToken")).filter(|t| valid_id(t)).cloned();
+            let (output, running, cancelled) = (&output, &running, &cancelled);
+            scope.spawn(move || {
+                let done = AtomicBool::new(false);
+                // The progress reporter is joined before the answer is sent, so no progress
+                // comes after it.
+                let answer = std::thread::scope(|inner| {
+                    if let Some(token) = &token {
+                        let stopped = || done.load(Ordering::Acquire) || key.as_ref().is_some_and(|k| lock(cancelled).contains(k));
+                        inner.spawn(move || report_progress(token, stopped, output));
+                    }
+                    let answer = handle_with(&message, window);
+                    done.store(true, Ordering::Release);
+                    answer
+                });
+                let dropped = key.as_ref().is_some_and(|key| {
+                    lock(running).remove(key);
+                    lock(cancelled).remove(key)
+                });
+                if let Some(answer) = answer.filter(|_| !dropped) {
+                    // A client that has gone away cannot be told; the reading ends with it.
+                    let _ = send(output, &answer);
+                }
+            });
+        }
+        Ok(())
+    })
 }
 
 #[cfg(test)]
@@ -700,7 +1043,11 @@ mod tests {
         assert_eq!(content.at(1).unwrap().get("data").unwrap().as_str(), Some("UE5HIQ=="));
         // Without a window the name is not a tool.
         let answer = handle(&json::parse(shot).unwrap()).unwrap();
-        assert_eq!(answer.get("result").unwrap().get("isError"), Some(&Value::Bool(true)));
+        assert_eq!(code(&answer), Some(-32602.0));
+    }
+
+    fn code(answer: &Value) -> Option<f64> {
+        answer.get("error")?.get("code")?.as_f64()
     }
 
     #[test]
@@ -708,7 +1055,7 @@ mod tests {
         for tool in &TOOLS {
             for (name, kind, what) in tool.arguments.iter().chain(tool.optional) {
                 let base = kind.split(':').next().unwrap();
-                assert!(["file", "save", "folder", "path", "folders", "files", "text"].contains(&base), "{}.{name}: kind {kind}", tool.name);
+                assert!(["file", "save", "folder", "path", "folders", "files", "text", "number", "whole", "yes"].contains(&base), "{}.{name}: kind {kind}", tool.name);
                 assert_eq!(kind.contains(':'), ["file", "save", "files"].contains(&base), "{}.{name}: kind {kind}", tool.name);
                 assert!(!what.is_empty());
             }
@@ -740,8 +1087,163 @@ mod tests {
         let answer = ask(r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"inspect","arguments":{}}}"#).unwrap();
         let text = answer.get("result").unwrap().get("content").unwrap().at(0).unwrap().get("text").unwrap().as_str().unwrap();
         assert!(text.contains("path"));
-        let answer = ask(r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"nope","arguments":{}}}"#).unwrap();
-        assert_eq!(answer.get("result").unwrap().get("isError"), Some(&Value::Bool(true)));
+        // An argument the tool does not have is refused by name, as the tool's own error.
+        let answer = ask(r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"archive_list","arguments":{"archive":"x.pak","limt":"5"}}}"#).unwrap();
+        let result = answer.get("result").unwrap();
+        assert_eq!(result.get("isError"), Some(&Value::Bool(true)));
+        assert!(result.get("content").unwrap().at(0).unwrap().get("text").unwrap().as_str().unwrap().contains("limt"));
+        // A number is taken as its text.
+        let tool = TOOLS.iter().find(|t| t.name == "archive_list").unwrap();
+        let checked = checked_arguments(tool, &json::parse(r#"{"archive":"x.pak","limit":5,"filter":null}"#).unwrap()).unwrap();
+        assert_eq!(checked, json::parse(r#"{"archive":"x.pak","limit":"5"}"#).unwrap());
+    }
+
+    #[test]
+    fn calls_that_cannot_reach_a_tool_are_protocol_errors() {
+        for call in [
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"nope","arguments":{}}}"#,
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"arguments":{}}}"#,
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"inspect","arguments":"x"}}"#,
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":"x"}"#,
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"cursor":"x"}}"#,
+        ] {
+            assert_eq!(code(&ask(call).unwrap()), Some(-32602.0), "{call}");
+        }
+    }
+
+    #[test]
+    fn ids_batches_and_client_answers_follow_json_rpc() {
+        // A null id, or one that is not a whole number, is refused.
+        assert_eq!(code(&ask(r#"{"jsonrpc":"2.0","id":null,"method":"ping"}"#).unwrap()), Some(-32600.0));
+        assert_eq!(code(&ask(r#"{"jsonrpc":"2.0","id":1.5,"method":"ping"}"#).unwrap()), Some(-32600.0));
+        // An answer from the client gets none.
+        assert!(ask(r#"{"jsonrpc":"2.0","id":9,"result":{}}"#).is_none());
+        assert!(ask(r#"{"jsonrpc":"2.0","id":9,"error":{"code":1,"message":"x"}}"#).is_none());
+        // A batch is answered as a batch; its notifications get nothing.
+        let answer = ask(r#"[{"jsonrpc":"2.0","id":1,"method":"ping"},{"jsonrpc":"2.0","method":"notifications/initialized"},{"jsonrpc":"2.0","id":2,"method":"ping"}]"#).unwrap();
+        assert_eq!(answer.write(), r#"[{"jsonrpc":"2.0","id":1,"result":{}},{"jsonrpc":"2.0","id":2,"result":{}}]"#);
+        assert!(ask(r#"[{"jsonrpc":"2.0","method":"notifications/initialized"}]"#).is_none());
+        assert_eq!(code(&ask("[]").unwrap()), Some(-32600.0));
+        assert_eq!(code(ask("[1]").unwrap().at(0).unwrap()), Some(-32600.0));
+        assert_eq!(code(&ask("7").unwrap()), Some(-32600.0));
+    }
+
+    #[test]
+    fn every_tool_has_a_title_hints_and_typed_arguments() {
+        let list = handle_with(&json::parse(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#).unwrap(), Some(&Fake)).unwrap();
+        for tool in list.get("result").unwrap().get("tools").unwrap().as_list().unwrap() {
+            let name = tool.get("name").unwrap().as_str().unwrap();
+            assert!(!tool.get("title").unwrap().as_str().unwrap().is_empty(), "{name}");
+            let hints = tool.get("annotations").unwrap();
+            assert_eq!(hints.get("openWorldHint"), Some(&Value::Bool(false)), "{name}");
+            // A tool that reads only never overwrites.
+            if hints.get("readOnlyHint") == Some(&Value::Bool(true)) {
+                assert_eq!(hints.get("destructiveHint"), Some(&Value::Bool(false)), "{name}");
+            }
+            assert_eq!(tool.get("outputSchema").is_some(), DESCRIBE_WINDOW.contains(&name), "{name}");
+        }
+        let convert = TOOLS.iter().find(|t| t.name == "convert").unwrap();
+        let height = |v: &str| checked_arguments(convert, &json::parse(&format!(r#"{{"height":{v}}}"#)).unwrap());
+        assert_eq!(height("2.18").unwrap(), json::parse(r#"{"height":"2.18"}"#).unwrap());
+        assert_eq!(height(r#""2.18""#).unwrap(), json::parse(r#"{"height":"2.18"}"#).unwrap());
+        assert!(height("0").is_err() && height(r#""tall""#).is_err());
+        let pak = TOOLS.iter().find(|t| t.name == "pak_build").unwrap();
+        let skip = |v: &str| checked_arguments(pak, &json::parse(&format!(r#"{{"skip_held":{v}}}"#)).unwrap());
+        assert_eq!(skip("true").unwrap(), json::parse(r#"{"skip_held":"yes"}"#).unwrap());
+        assert_eq!(skip(r#""No""#).unwrap(), json::parse(r#"{"skip_held":"no"}"#).unwrap());
+        assert!(skip(r#""maybe""#).is_err());
+        let list_tool = TOOLS.iter().find(|t| t.name == "archive_list").unwrap();
+        assert!(checked_arguments(list_tool, &json::parse(r#"{"limit":1.5}"#).unwrap()).is_err());
+        // The start says who the server is and how to use it, at the newest version it speaks.
+        let start = ask(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}"#).unwrap();
+        let result = start.get("result").unwrap();
+        assert_eq!(result.get("protocolVersion").unwrap().as_str(), Some("2025-11-25"));
+        assert_eq!(result.get("serverInfo").unwrap().get("title").unwrap().as_str(), Some("3D to CGF"));
+        assert!(result.get("instructions").unwrap().as_str().unwrap().contains("convert"));
+    }
+
+    /// A window that answers every describing tool with a description.
+    struct Describing;
+    impl Window for Describing {
+        fn call(&self, name: &str, _: &Value) -> Result<Vec<Content>, String> {
+            Ok(vec![Content::Text(if name == "ui_key" { "not a description".into() } else { r#"{"busy":false,"status":"","statusIsError":false,"bar":[],"warnings":[],"left":null,"right":null}"#.into() })])
+        }
+    }
+
+    #[test]
+    fn describing_window_tools_give_structured_content() {
+        let call = |name: &str, arguments: &str| {
+            let text = format!(r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"{name}","arguments":{arguments}}}}}"#);
+            handle_with(&json::parse(&text).unwrap(), Some(&Describing)).unwrap().get("result").unwrap().clone()
+        };
+        let state = call("ui_state", "{}");
+        assert_eq!(state.get("structuredContent").unwrap().get("busy"), Some(&Value::Bool(false)));
+        assert_eq!(state.get("isError"), Some(&Value::Bool(false)));
+        // An answer that is not the described object is an error, not content the schema denies.
+        let key = call("ui_key", r#"{"key":"Escape"}"#);
+        assert_eq!(key.get("isError"), Some(&Value::Bool(true)));
+        assert!(key.get("structuredContent").is_none());
+    }
+
+    /// A window whose ui_wait works for a while, saying what it does as it goes.
+    struct Working;
+    impl Window for Working {
+        fn call(&self, _: &str, _: &Value) -> Result<Vec<Content>, String> {
+            crate::progress::set("Working out material 1 of 2");
+            std::thread::sleep(std::time::Duration::from_millis(700));
+            crate::progress::set("Working out material 2 of 2");
+            std::thread::sleep(std::time::Duration::from_millis(700));
+            crate::progress::clear();
+            Ok(vec![Content::Text(r#"{"busy":false,"status":"","statusIsError":false,"bar":[],"warnings":[],"left":null,"right":null}"#.into())])
+        }
+    }
+
+    #[test]
+    fn a_call_with_a_progress_token_is_told_the_progress_before_its_answer() {
+        let _alone = crate::progress::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let input = concat!(r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ui_wait","arguments":{},"_meta":{"progressToken":"p"}}}"#, "\n");
+        let mut out = Vec::new();
+        serve_with(input.as_bytes(), &mut out, Some(&Working)).unwrap();
+        let lines: Vec<Value> = std::str::from_utf8(&out).unwrap().lines().map(|l| json::parse(l).unwrap()).collect();
+        let (answer, notices) = lines.split_last().unwrap();
+        assert_eq!(answer.get("id"), Some(&Value::Number(1.0)));
+        assert!(!notices.is_empty());
+        for (n, notice) in notices.iter().enumerate() {
+            let params = notice.get("params").unwrap();
+            assert_eq!(notice.get("method").unwrap().as_str(), Some("notifications/progress"));
+            assert_eq!(params.get("progressToken").unwrap().as_str(), Some("p"));
+            assert_eq!(params.get("progress").unwrap().as_f64(), Some(n as f64 + 1.0));
+            assert!(params.get("message").unwrap().as_str().unwrap().starts_with("Working out material"));
+        }
+    }
+
+    /// A window whose ui_wait takes a while, to see what is answered meanwhile.
+    struct Slow;
+    impl Window for Slow {
+        fn call(&self, _: &str, _: &Value) -> Result<Vec<Content>, String> {
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            Ok(vec![Content::Text("done".into())])
+        }
+    }
+
+    #[test]
+    fn a_ping_is_answered_while_a_call_runs_and_a_cancelled_call_is_not_answered() {
+        let input = concat!(
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ui_wait","arguments":{}}}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"ui_wait","arguments":{}}}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":2}}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","id":3,"method":"ping"}"#,
+            "\n",
+        );
+        let mut out = Vec::new();
+        serve_with(input.as_bytes(), &mut out, Some(&Slow)).unwrap();
+        let lines: Vec<&str> = std::str::from_utf8(&out).unwrap().lines().collect();
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert_eq!(lines[0], r#"{"jsonrpc":"2.0","id":3,"result":{}}"#);
+        assert!(lines[1].starts_with(r#"{"jsonrpc":"2.0","id":1,"result""#), "{}", lines[1]);
     }
 
     #[test]

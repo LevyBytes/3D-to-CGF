@@ -295,7 +295,7 @@ pub fn run(mut args: Vec<String>) -> ExitCode {
     match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
         ["inspect", file] => inspect(Path::new(file)),
         ["round-trip", path] => round_trip(Path::new(path)),
-        ["mcp"] => match crate::mcp::serve(std::io::stdin().lock(), std::io::stdout().lock()) {
+        ["mcp"] => match crate::mcp::serve(std::io::stdin().lock(), std::io::stdout()) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
                 eprintln!("3dtocgf: {e}");

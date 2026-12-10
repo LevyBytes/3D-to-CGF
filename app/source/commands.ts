@@ -14,6 +14,8 @@ export interface ModelRef {
   path: string;
   collection?: string;
   animation?: string;
+  /** When a conversion wrote the file, so a side already showing it loads it again. */
+  written?: number;
 }
 
 export interface Converted {
@@ -65,6 +67,12 @@ export async function convert(input: string, outputFolder: string, options: Conv
 /** The collections of a .blend file that hold objects, by name. */
 export async function listCollections(path: string): Promise<Collection[]> {
   return invoke<Collection[]>("list_collections", { path });
+}
+
+/** What a long read is doing now, or "" when none is running or outside the app. */
+export async function readProgress(): Promise<string> {
+  if (!inApp) return "";
+  return invoke<string>("progress");
 }
 
 export function isBlend(path: string): boolean {

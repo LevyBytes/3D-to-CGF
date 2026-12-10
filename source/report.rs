@@ -1061,22 +1061,16 @@ pub fn model_glb(path: &Path, animation: Option<&Path>) -> io::Result<(Vec<u8>, 
 /// The longer side, in pixels, of the pictures sent to the view for a `.blend` source.
 const VIEW_SIDE: usize = 512;
 
-/// A picture no larger than the view needs. `made` holds the ones already shrunk.
-fn small<'a>(made: &mut Vec<(&'a Vec<u8>, Vec<u8>)>, bytes: &'a Option<Vec<u8>>) -> Option<Vec<u8>> {
-    let bytes = bytes.as_ref()?;
-    if let Some((_, done)) = made.iter().find(|(from, _)| from.len() == bytes.len() && *from == bytes) {
-        return Some(done.clone());
-    }
-    let out = match crate::jpeg::picture(bytes) {
+/// A picture no larger than the view needs.
+fn small(bytes: &[u8]) -> Vec<u8> {
+    match crate::jpeg::picture(bytes) {
         Ok(image) if image.width.max(image.height) > VIEW_SIDE => {
             let scale = VIEW_SIDE as f32 / image.width.max(image.height) as f32;
             let side = |v: usize| ((v as f32 * scale).round() as usize).max(1);
             crate::png::encode(&image.resized(side(image.width), side(image.height)))
         }
-        _ => bytes.clone(),
-    };
-    made.push((bytes, out.clone()));
-    Some(out)
+        _ => bytes.to_vec(),
+    }
 }
 
 /// Write a stored texture (its head file, with the numbered files beside it) as a PNG at
@@ -1208,15 +1202,32 @@ pub fn source_glb(path: &Path, animation: Option<&Path>, collection: Option<&str
     if lower.ends_with(".blend") {
         let (model, _) = read_model(path, collection)?;
         let name = collection.unwrap_or(&name).to_string();
-        // Source pictures can be very large; the view gets small copies, each made once.
-        let mut made = Vec::new();
+        crate::progress::set("Making the view's pictures");
+        // Source pictures can be very large; the view gets small copies, each made once, all
+        // at the same time on threads of their own.
+        let mut unique: Vec<&Vec<u8>> = Vec::new();
+        for picture in model.images.iter().flat_map(|i| [&i.colour, &i.normal]).flatten() {
+            if !unique.iter().any(|u| *u == picture) {
+                unique.push(picture);
+            }
+        }
+        let (shrunk, surfaces): (Vec<Vec<u8>>, Vec<Option<Vec<u8>>>) = std::thread::scope(|scope| {
+            let shrinking: Vec<_> = unique.iter().map(|&picture| scope.spawn(move || small(picture))).collect();
+            let surfacing: Vec<_> = model
+                .images
+                .iter()
+                .map(|i| scope.spawn(move || surface_png(i.roughness.as_deref(), i.metal.as_deref(), i.metal_fixed)))
+                .collect();
+            let join = "a picture worker stopped";
+            (shrinking.into_iter().map(|h| h.join().expect(join)).collect(), surfacing.into_iter().map(|h| h.join().expect(join)).collect())
+        });
+        crate::progress::clear();
+        let view = |picture: &Option<Vec<u8>>| picture.as_ref().map(|p| shrunk[unique.iter().position(|u| *u == p).expect("listed above")].clone());
         let images: Vec<Images> = model
             .images
             .iter()
-            .map(|i| {
-                let surface = surface_png(i.roughness.as_deref(), i.metal.as_deref(), i.metal_fixed);
-                Images { colour: small(&mut made, &i.colour), normal: small(&mut made, &i.normal), roughness: surface, ..Images::default() }
-            })
+            .zip(surfaces)
+            .map(|(i, surface)| Images { colour: view(&i.colour), normal: view(&i.normal), roughness: surface, ..Images::default() })
             .collect();
         return Ok(finish(&model.mesh, model.skeleton.as_ref(), 0.0, &name, &images));
     }
@@ -1270,6 +1281,7 @@ pub fn source_glb(path: &Path, animation: Option<&Path>, collection: Option<&str
     let name = main.file_stem().and_then(|s| s.to_str()).unwrap_or("mesh").to_string();
     Ok(finish(&mesh, skeleton.as_ref(), box_error, &name, &images))
 }
+
 
 /// The longest side of a picture sent to the viewer.
 const PREVIEW_SIDE: usize = 512;
@@ -1688,7 +1700,10 @@ fn read_library(text: &str) -> Vec<(String, String, String)> {
 /// The collections of a `.blend` file that hold objects, sorted by name, each with how many
 /// objects it holds counting the collections inside it. Also the file's version number.
 pub fn collections(path: &Path) -> io::Result<(Vec<(String, usize)>, u32)> {
-    let file = crate::blend::Blend::open(path)?;
+    crate::progress::set(format!("Reading the blocks of {}", path.file_name().map_or(String::new(), |n| n.to_string_lossy().to_string())));
+    let file = crate::blend::Blend::open(path);
+    crate::progress::clear();
+    let file = file?;
     let collections = file.collections()?;
     let by_address: std::collections::HashMap<u64, usize> = collections.iter().enumerate().map(|(i, c)| (c.address, i)).collect();
     let mut out: Vec<(String, usize)> = Vec::new();
@@ -1826,6 +1841,24 @@ pub fn read_skeleton(path: &Path) -> io::Result<Skeleton> {
     Skeleton::parse(&chunk.data).map_err(|e| bad(e.to_string()))
 }
 
+/// How many `.blend` collections already read are kept while the program runs.
+const KEPT_COLLECTIONS: usize = 3;
+
+/// A collection read from a `.blend` file: the file's full path, length and modified time,
+/// and the collection's name. A file changed on disk no longer matches.
+type CollectionKey = (PathBuf, u64, Option<std::time::SystemTime>, String);
+
+/// The collections read most recently, newest last. Working out a collection's materials
+/// takes many seconds, and the window reads the same one to show it and again to convert it.
+static KEPT: std::sync::Mutex<Vec<(CollectionKey, std::sync::Arc<(crate::obj::Model, Vec<String>)>)>> = std::sync::Mutex::new(Vec::new());
+
+/// The key a `.blend` collection is kept under, or none when the file cannot be looked at.
+fn collection_key(input: &Path, collection: &str) -> Option<CollectionKey> {
+    let full = fs::canonicalize(input).ok()?;
+    let meta = fs::metadata(&full).ok()?;
+    Some((full, meta.len(), meta.modified().ok(), collection.to_string()))
+}
+
 /// A source model, and what was left out while reading it.
 fn read_model(input: &Path, collection: Option<&str>) -> io::Result<(crate::obj::Model, Vec<String>)> {
     let bad = |m: String| io::Error::new(io::ErrorKind::InvalidData, m);
@@ -1833,8 +1866,37 @@ fn read_model(input: &Path, collection: Option<&str>) -> io::Result<(crate::obj:
     if ending == "blend" {
         let collection = collection
             .ok_or_else(|| bad(format!("{}: name the collection to convert; the list command shows them", input.display())))?;
-        let file = crate::blend::Blend::open(input)?;
-        file.model(collection).map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", input.display())))
+        let key = collection_key(input, collection);
+        if let Some(key) = &key {
+            // A collection used again becomes the newest kept.
+            let kept = KEPT.lock().ok().and_then(|mut kept| {
+                let at = kept.iter().position(|(k, _)| k == key)?;
+                let entry = kept.remove(at);
+                let read = std::sync::Arc::clone(&entry.1);
+                kept.push(entry);
+                Some(read)
+            });
+            if let Some(read) = kept {
+                return Ok((*read).clone());
+            }
+        }
+        let read = (|| {
+            crate::progress::set(format!("Reading the blocks of {}", input.file_name().map_or(String::new(), |n| n.to_string_lossy().to_string())));
+            let file = crate::blend::Blend::open(input)?;
+            file.model(collection).map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", input.display())))
+        })();
+        crate::progress::clear();
+        let read = read?;
+        // Kept only when the file is unchanged since it was looked at.
+        if let Some(key) = key.filter(|k| collection_key(input, collection).as_ref() == Some(k)) {
+            if let Ok(mut kept) = KEPT.lock() {
+                kept.retain(|(k, _)| k != &key);
+                kept.push((key, std::sync::Arc::new(read.clone())));
+                let over = kept.len().saturating_sub(KEPT_COLLECTIONS);
+                kept.drain(..over);
+            }
+        }
+        Ok(read)
     } else if ending == "glb" {
         crate::gltf::parse(&fs::read(input)?).map(|m| (m, Vec::new())).map_err(|e| bad(format!("{}: {}", input.display(), e.message)))
     } else {

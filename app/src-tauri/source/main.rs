@@ -39,6 +39,12 @@ struct Collection {
 }
 
 /// The collections of a .blend file that hold objects.
+/// What a long read is doing now, or an empty line when none is running.
+#[tauri::command]
+fn progress() -> String {
+    threedimensionstocgf::progress::get()
+}
+
 #[tauri::command(async)]
 fn list_collections(path: String) -> Result<Vec<Collection>, String> {
     let (list, _) = threedimensionstocgf::report::collections(Path::new(&path)).map_err(|e| e.to_string())?;
@@ -155,6 +161,29 @@ fn leave_own_console() {
 #[derive(Default, Clone)]
 struct Waiting(Arc<Mutex<HashMap<u64, mpsc::Sender<String>>>>);
 
+/// Whether the page has loaded and can answer the MCP server. A request sent before that
+/// would be lost, so the server waits for it.
+#[derive(Default, Clone)]
+struct Ready(Arc<(Mutex<bool>, std::sync::Condvar)>);
+
+impl Ready {
+    /// Wait until the page is ready, at most `limit`; whether it is.
+    fn wait(&self, limit: Duration) -> bool {
+        let (ready, signal) = &*self.0;
+        let guard = ready.lock().unwrap_or_else(|e| e.into_inner());
+        let (guard, _) = signal.wait_timeout_while(guard, limit, |ready| !*ready).unwrap_or_else(|e| e.into_inner());
+        *guard
+    }
+}
+
+/// The page says it can answer the MCP server.
+#[tauri::command]
+fn ui_ready(ready: tauri::State<Ready>) {
+    let (flag, signal) = &*ready.0;
+    *flag.lock().unwrap_or_else(|e| e.into_inner()) = true;
+    signal.notify_all();
+}
+
 /// The page's answer to one request of the MCP server.
 #[tauri::command]
 fn ui_reply(id: u64, result: String, waiting: tauri::State<Waiting>) {
@@ -167,6 +196,7 @@ fn ui_reply(id: u64, result: String, waiting: tauri::State<Waiting>) {
 struct Driver {
     app: tauri::AppHandle,
     waiting: Waiting,
+    ready: Ready,
     next: AtomicU64,
 }
 
@@ -198,6 +228,10 @@ impl threedimensionstocgf::mcp::Window for Driver {
             }
             return Ok(vec![Content::Text(text), Content::Image(png)]);
         }
+        // A request sent before the page has loaded would be lost: wait for it first.
+        if !self.ready.wait(Duration::from_secs(120)) {
+            return Err("the window's page did not load within 120 s".into());
+        }
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let (sender, receiver) = mpsc::channel();
         self.waiting.0.lock().unwrap_or_else(|e| e.into_inner()).insert(id, sender);
@@ -211,7 +245,7 @@ impl threedimensionstocgf::mcp::Window for Driver {
         let limit = if name == "ui_wait" || arguments.get("wait").and_then(Value::as_str) == Some("yes") { 3600 } else { 60 };
         let answer = receiver.recv_timeout(Duration::from_secs(limit));
         self.waiting.0.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
-        let answer = answer.map_err(|_| "the window's page did not answer; it may still be loading".to_string())?;
+        let answer = answer.map_err(|_| format!("the window's page did not answer within {limit} s"))?;
         let answer = threedimensionstocgf::json::parse(&answer).map_err(|e| e.to_string())?;
         if let Some(error) = answer.get("error").and_then(Value::as_str) {
             return Err(error.to_string());
@@ -241,8 +275,11 @@ fn main() -> std::process::ExitCode {
 fn window(served: bool) {
     let waiting = Waiting::default();
     let for_server = waiting.clone();
+    let ready = Ready::default();
+    let ready_for_server = ready.clone();
     tauri::Builder::default()
         .manage(waiting)
+        .manage(ready)
         .setup(move |app| {
             // The window is made here rather than from the settings alone, so that the web
             // view keeps its data beside the program and the program stays portable.
@@ -253,9 +290,9 @@ fn window(served: bool) {
             }
             window.build()?;
             if served {
-                let driver = Driver { app: app.handle().clone(), waiting: for_server.clone(), next: AtomicU64::new(1) };
+                let driver = Driver { app: app.handle().clone(), waiting: for_server.clone(), ready: ready_for_server.clone(), next: AtomicU64::new(1) };
                 std::thread::spawn(move || {
-                    if let Err(e) = threedimensionstocgf::mcp::serve_with(std::io::stdin().lock(), std::io::stdout().lock(), Some(&driver)) {
+                    if let Err(e) = threedimensionstocgf::mcp::serve_with(std::io::stdin().lock(), std::io::stdout(), Some(&driver)) {
                         eprintln!("3dtocgf: {e}");
                     }
                     driver.app.exit(0);
@@ -264,7 +301,7 @@ fn window(served: bool) {
             Ok(())
         })
         .plugin(tauri_plugin_dialog::init())
-        .invoke_handler(tauri::generate_handler![load_model, convert, list_collections, tool_list, run_tool, ui_reply])
+        .invoke_handler(tauri::generate_handler![load_model, convert, list_collections, progress, tool_list, run_tool, ui_reply, ui_ready])
         .run(tauri::generate_context!())
         .expect("the window could not start");
 }

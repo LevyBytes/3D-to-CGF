@@ -19,8 +19,40 @@ use std::io::{self, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 /// Where a file's bytes are read from: the file itself, or its decompressed bytes in memory.
-trait Source: Read + Seek {}
-impl<T: Read + Seek> Source for T {}
+/// Moving keeps the bytes already read ahead when the place is among them: a seek on a
+/// buffered file throws them away, and a large file has millions of small blocks, so each
+/// block would cost a fresh read of the whole buffer.
+trait Source: Read + Seek {
+    /// Move `count` bytes forward from here.
+    fn skip(&mut self, count: u64) -> io::Result<()>;
+    /// Move to `offset` from the start.
+    fn goto(&mut self, offset: u64) -> io::Result<()>;
+}
+
+impl Source for io::Cursor<Vec<u8>> {
+    fn skip(&mut self, count: u64) -> io::Result<()> {
+        self.set_position(self.position() + count);
+        Ok(())
+    }
+
+    fn goto(&mut self, offset: u64) -> io::Result<()> {
+        self.set_position(offset);
+        Ok(())
+    }
+}
+
+impl Source for BufReader<File> {
+    fn skip(&mut self, count: u64) -> io::Result<()> {
+        let count = i64::try_from(count).map_err(|_| bad("a block is too long to skip"))?;
+        self.seek_relative(count)
+    }
+
+    fn goto(&mut self, offset: u64) -> io::Result<()> {
+        let here = self.stream_position()?;
+        let step = i64::try_from(offset as i128 - here as i128).map_err(|_| bad("a block lies too far away"))?;
+        self.seek_relative(step)
+    }
+}
 
 /// The most a compressed file may grow to when decompressed.
 const DECOMPRESSED_MAX: usize = 8 << 30;
@@ -212,7 +244,7 @@ impl Blend {
                 types = Some(parse_types(&data)?);
             } else {
                 blocks.push(Block { address, offset: position, length, kind, code });
-                file.seek(SeekFrom::Current(length as i64))?;
+                file.skip(length)?;
             }
             position += length;
         }
@@ -250,7 +282,7 @@ impl Blend {
         let block = self.blocks[found];
         let mut data = vec![0u8; block.length as usize];
         let mut file = self.file.borrow_mut();
-        file.seek(SeekFrom::Start(block.offset))?;
+        file.goto(block.offset)?;
         file.read_exact(&mut data)?;
         Ok(Some(data))
     }
@@ -553,6 +585,7 @@ impl Blend {
     /// rest place, materials and their pictures. Also what was left out.
     pub fn model(&self, collection: &str) -> io::Result<(Model, Vec<String>)> {
         let mut warnings = Vec::new();
+        crate::progress::set(format!("Reading the meshes of {collection}"));
         let all = self.collections()?;
         let root = all
             .iter()
@@ -982,7 +1015,8 @@ impl Blend {
                 }
             }
         }
-        for (&address, area) in material_addresses.iter().zip(&areas) {
+        for (number, (&address, area)) in material_addresses.iter().zip(&areas).enumerate() {
+            crate::progress::set(format!("Working out material {} of {}", number + 1, material_addresses.len()));
             let span = if area.1 > 1e-12 { (area.0 / area.1).sqrt() as f32 } else { 1.0 };
             let (images, found) = crate::shade::material_images(self, address, &mut pictures, span)?;
             for note in found {

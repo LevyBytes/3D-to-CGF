@@ -32,6 +32,7 @@ pub mod nodes;
 pub mod obj;
 pub mod pack;
 pub mod png;
+pub mod progress;
 pub mod report;
 pub mod reshape;
 pub mod retarget;

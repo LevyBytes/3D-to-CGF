@@ -248,8 +248,8 @@ export function CompareView({ left, right, clip, turns, onLoaded }: Props) {
   };
 
   // A side loads again only when what it shows changes, not when its object is rebuilt.
-  useEffect(() => load("left", left), [left?.path, left?.collection, left?.animation]);
-  useEffect(() => load("right", right), [right?.path, right?.collection, right?.animation]);
+  useEffect(() => load("left", left), [left?.path, left?.collection, left?.animation, left?.written]);
+  useEffect(() => load("right", right), [right?.path, right?.collection, right?.animation, right?.written]);
 
   useEffect(() => {
     const state = stateRef.current;

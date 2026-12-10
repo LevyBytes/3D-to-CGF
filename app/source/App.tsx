@@ -7,6 +7,7 @@ import {
   MODELS,
   pickFile,
   pickFolder,
+  readProgress,
   SOURCES,
   type Collection,
   type ModelRef,
@@ -37,18 +38,44 @@ interface Form {
 
 const BLANK: Form = { input: "", collections: [], collection: "", folder: "", skeleton: "", bones: "", textureFolder: "", height: "" };
 
+/** A .blend file being opened on one side: its collections, to choose the one to show. */
+interface Opening {
+  side: Side;
+  path: string;
+  collections: Collection[];
+  collection: string;
+}
+
 function fileName(path: string): string {
   return path.split(/[\\/]/).pop() ?? path;
 }
 
-function describe(panel: Panel): string {
+/** A side's line under its title; while it loads, what the program is doing now. Only a
+ * .blend collection's side is given that line: the program's other reads do not set it. */
+function describe(panel: Panel, progress: string): string {
   if (panel.error) return panel.error;
-  if (!panel.info) return "Loading…";
+  if (!panel.info) return progress ? `Loading… ${progress}` : "Loading…";
   const { vertices, triangles, bones, clips } = panel.info;
   const parts = [`${vertices.toLocaleString()} vertices`, `${Math.round(triangles).toLocaleString()} triangles`];
   if (bones > 0) parts.push(`${bones} bones`);
   if (clips.length > 0) parts.push(`${clips.length} animation${clips.length === 1 ? "" : "s"}`);
   return parts.join(", ");
+}
+
+/** A side given a model, kept as it is when that model is the one it shows already: the view
+ * loads a side only when its file, collection or animation changes, so a cleared side would
+ * wait for a load that never comes. */
+function showing(panel: Panel, model: ModelRef): Panel {
+  const now = panel.model;
+  if (
+    now !== null &&
+    now.path === model.path &&
+    now.collection === model.collection &&
+    now.animation === model.animation &&
+    now.written === model.written
+  )
+    return panel;
+  return { ...EMPTY, model };
 }
 
 function title(model: ModelRef): string {
@@ -86,6 +113,7 @@ export function App() {
   const [clip, setClip] = useState(0);
   const [turns, setTurns] = useState(0);
   const [toolsOpen, setToolsOpen] = useState(false);
+  const [opening, setOpening] = useState<Opening | null>(null);
   // The forms hang below the bar, which takes a second line when its buttons do not fit.
   const barRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
@@ -102,7 +130,8 @@ export function App() {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== "Escape" || busy) return;
-      if (form) setForm(null);
+      if (opening) setOpening(null);
+      else if (form) setForm(null);
       else if (toolsOpen) setToolsOpen(false);
       else if (warnings) setWarnings(null);
       else return;
@@ -110,7 +139,7 @@ export function App() {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [busy, form, toolsOpen, warnings]);
+  }, [busy, opening, form, toolsOpen, warnings]);
 
   // In a plain browser the two models come from the page address, for automated screenshots.
   useEffect(() => {
@@ -123,6 +152,27 @@ export function App() {
     setTurns(Number(query.get("turns") ?? 0) || 0);
   }, []);
 
+  // While a run goes or a side loads, what the program is doing now, asked twice a second.
+  const [progress, setProgress] = useState("");
+  const loading = [left, right].some((panel) => panel.model && !panel.info && !panel.error);
+  useEffect(() => {
+    if (!busy && !loading) {
+      setProgress("");
+      return;
+    }
+    let current = true;
+    const ask = () =>
+      readProgress()
+        .then((line) => current && setProgress(line))
+        .catch(() => {});
+    ask();
+    const timer = setInterval(ask, 500);
+    return () => {
+      current = false;
+      clearInterval(timer);
+    };
+  }, [busy, loading]);
+
   const onLoaded = useCallback((side: Side, info: SideInfo | null, error: string | null) => {
     const set = side === "left" ? setLeft : setRight;
     set((panel) => ({ ...panel, info, error }));
@@ -134,10 +184,33 @@ export function App() {
     const path = await pickFile(side === "left" ? "Open the source model" : "Open the converted model", "3D models", MODELS);
     if (!path) return;
     if (isBlend(path)) {
-      setStatus({ text: "A .blend file holds many models: use Convert to choose one of its collections.", error: false });
+      // A .blend file holds many models: read its collections, then show the one chosen.
+      setForm(null);
+      setToolsOpen(false);
+      setOpening({ side, path, collections: [], collection: "" });
+      setBusy(true);
+      setStatus({ text: `Reading the collections of ${fileName(path)}…`, error: false });
+      try {
+        const collections = await listCollections(path);
+        if (collections.length === 0) throw new Error(`${fileName(path)} has no collection that holds objects`);
+        setOpening((o) => (o && o.path === path ? { ...o, collections, collection: collections[0].name } : o));
+        setStatus({ text: "", error: false });
+      } catch (error) {
+        setOpening(null);
+        fail(error);
+      } finally {
+        setBusy(false);
+      }
       return;
     }
-    (side === "left" ? setLeft : setRight)((panel) => ({ ...EMPTY, model: { path, animation: panel.model?.animation } }));
+    (side === "left" ? setLeft : setRight)((panel) => showing(panel, { path, animation: panel.model?.animation }));
+  };
+
+  const openCollection = () => {
+    if (!opening?.collection) return;
+    const { side, path, collection } = opening;
+    (side === "left" ? setLeft : setRight)((panel) => showing(panel, { path, collection, animation: panel.model?.animation }));
+    setOpening(null);
   };
 
   // One animation database plays on both sides, so their loops can be compared.
@@ -146,7 +219,7 @@ export function App() {
     if (!animation) return;
     setClip(0);
     for (const set of [setLeft, setRight]) {
-      set((panel) => (panel.model ? { ...EMPTY, model: { ...panel.model, animation } } : panel));
+      set((panel) => (panel.model ? showing(panel, { ...panel.model, animation }) : panel));
     }
   };
 
@@ -199,8 +272,9 @@ export function App() {
         textureFolder: textureFolder.trim() || undefined,
         height: Number(height) > 0 ? Number(height) : undefined,
       });
-      setLeft({ ...EMPTY, model: { path: input, collection: collection || undefined } });
-      setRight({ ...EMPTY, model: { path: result.files[0] } });
+      // The source is unchanged: a side already showing it stays. The converted file is new.
+      setLeft((panel) => showing(panel, { path: input, collection: collection || undefined, animation: panel.model?.animation }));
+      setRight({ ...EMPTY, model: { path: result.files[0], written: Date.now() } });
       setClip(0);
       setStatus({ text: result.summary, error: false });
       setWarnings(result.warnings);
@@ -241,6 +315,7 @@ export function App() {
           <button
             onClick={() => {
               setToolsOpen(false);
+              setOpening(null);
               setForm(form ? null : BLANK);
             }}
             disabled={busy}
@@ -251,6 +326,7 @@ export function App() {
           <button
             onClick={() => {
               setForm(null);
+              setOpening(null);
               setToolsOpen(!toolsOpen);
             }}
             disabled={busy && !toolsOpen}
@@ -284,7 +360,7 @@ export function App() {
           )}
           <div className="spacer" />
           <div className={status.error ? "status error" : "status"} role="status" title={status.text}>
-            {status.text}
+            {busy && progress ? `${status.text} ${progress}` : status.text}
           </div>
           {busySince !== null && <Elapsed since={busySince} />}
           {busy && <div className="progress" role="progressbar" aria-label="Working" />}
@@ -419,7 +495,49 @@ export function App() {
           </div>
         </form>
       )}
-      {toolsOpen && !form && (
+      {opening && (
+        <form
+          className="sheet open"
+          onSubmit={(e) => {
+            e.preventDefault();
+            openCollection();
+          }}
+        >
+          <div className="row">
+            <label className="name" htmlFor="open-collection">
+              Collection
+            </label>
+            <select
+              id="open-collection"
+              data-field="collection"
+              autoFocus
+              value={opening.collection}
+              onChange={(e) => setOpening({ ...opening, collection: e.target.value })}
+            >
+              {opening.collections.length === 0 && <option value="">Reading the file…</option>}
+              {opening.collections.map((c) => (
+                <option key={c.name} value={c.name}>
+                  {c.name} ({c.objects} object{c.objects === 1 ? "" : "s"})
+                </option>
+              ))}
+            </select>
+          </div>
+          <div className="row end">
+            <span className="hint">
+              {opening.collections.length === 0
+                ? "Reading the file's collections…"
+                : `${fileName(opening.path)} holds many models: choose the collection to show as the ${opening.side === "left" ? "source" : "converted model"}.`}
+            </span>
+            <button type="button" onClick={() => setOpening(null)}>
+              Cancel
+            </button>
+            <button type="submit" className="primary" disabled={!opening.collection}>
+              Open
+            </button>
+          </div>
+        </form>
+      )}
+      {toolsOpen && !form && !opening && (
         <ToolsSheet
           onClose={() => setToolsOpen(false)}
           onBusy={(running, text, error) => {
@@ -428,7 +546,7 @@ export function App() {
           }}
         />
       )}
-      {warnings && warnings.length > 0 && !form && !toolsOpen && (
+      {warnings && warnings.length > 0 && !form && !toolsOpen && !opening && (
         <ul className="sheet warnings">
           {warnings.map((w, i) => (
             <li key={i}>{w}</li>
@@ -438,13 +556,13 @@ export function App() {
       {left.model && (
         <div className="label left">
           <div className="title">Source: {title(left.model)}</div>
-          <div className="detail">{describe(left)}</div>
+          <div className="detail">{describe(left, left.model.collection ? progress : "")}</div>
         </div>
       )}
       {right.model && (
         <div className="label right">
           <div className="title">Converted: {title(right.model)}</div>
-          <div className="detail">{describe(right)}</div>
+          <div className="detail">{describe(right, right.model.collection ? progress : "")}</div>
         </div>
       )}
     </>

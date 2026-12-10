@@ -85,8 +85,8 @@ enum Op {
     Pass,
     /// A cloudy pattern. Inputs: place, W, scale, detail, roughness, lacunarity, distortion.
     /// The place is the UV when `placed` is false. Gives the pattern as a number, then as
-    /// a colour.
-    Noise { placed: bool, dimensions: u8, normalize: bool },
+    /// a colour; the colour, two more patterns, is worked out only when `colour` is set.
+    Noise { placed: bool, dimensions: u8, normalize: bool, colour: bool },
     /// A height turned into a surface direction, kept as the colours of a normal picture.
     /// Inputs: strength, distance, height, the direction underneath, then the height's
     /// slope along U and along V, which the bake fills in. `span` is how many metres of
@@ -614,7 +614,7 @@ impl Program {
                 one(grey((c[0] + c[1] + c[2]) / 3.0))
             }
             Op::Pass => one(get(0)),
-            Op::Noise { placed, dimensions, normalize } => {
+            Op::Noise { placed, dimensions, normalize, colour } => {
                 let v = if placed { get(0) } else { [uv[0], uv[1], 0.0, 1.0] };
                 let scale = get(2)[0];
                 let mut at = match dimensions {
@@ -633,7 +633,8 @@ impl Program {
                     if normalize { sum * 0.5 + 0.5 } else { sum }
                 };
                 let first = cloud(0.0);
-                [grey(first), [first, cloud(31.4), cloud(73.9), 1.0], ZERO]
+                let tinted = if colour { [first, cloud(31.4), cloud(73.9), 1.0] } else { ZERO };
+                [grey(first), tinted, ZERO]
             }
             Op::Bump { invert, span } => {
                 let (strength, distance, under) = (get(0)[0].clamp(0.0, 1.0), get(1)[0], get(3));
@@ -649,9 +650,10 @@ impl Program {
 
     /// Work out every needed step at one place. `near` holds the steps' results one pixel
     /// along U and one along V, `step` apart, for the steps that need a slope.
-    fn pixel(&self, needed: &[bool], uv: [f32; 2], values: &mut [[Value; OUTS]], near: Option<(&[Vec<[Value; OUTS]>; 2], f32)>) {
+    /// `ops` is each step's work as this bake runs it.
+    fn pixel(&self, ops: &[Op], needed: &[bool], uv: [f32; 2], values: &mut [[Value; OUTS]], near: Option<(&[Vec<[Value; OUTS]>; 2], f32)>) {
         let mut inputs = [ZERO; 8];
-        for (n, step) in self.steps.iter().enumerate() {
+        for (n, (step, &op)) in self.steps.iter().zip(ops).enumerate() {
             if !needed[n] {
                 continue;
             }
@@ -661,12 +663,12 @@ impl Program {
                     Src::Node(from, out) => values[from as usize][out as usize],
                 };
             }
-            if let (Op::Bump { .. }, Some((near, apart)), Some(Src::Node(from, out))) = (step.op, near, step.inputs.get(2)) {
+            if let (Op::Bump { .. }, Some((near, apart)), Some(Src::Node(from, out))) = (op, near, step.inputs.get(2)) {
                 let here = inputs[2][0];
                 inputs[4] = grey((near[0][*from as usize][*out as usize][0] - here) / apart);
                 inputs[5] = grey((near[1][*from as usize][*out as usize][0] - here) / apart);
             }
-            values[n] = self.run(step.op, &inputs[..step.inputs.len().min(8)], uv);
+            values[n] = self.run(op, &inputs[..step.inputs.len().min(8)], uv);
         }
     }
 
@@ -689,22 +691,58 @@ impl Program {
                 }
             }
         }
+        // A height's slope needs the height worked out one pixel further each way too: only
+        // the steps the bumps' heights come from, not the whole material.
+        let mut for_height = vec![false; self.steps.len()];
+        for (n, step) in self.steps.iter().enumerate() {
+            if needed[n] && matches!(step.op, Op::Bump { .. }) {
+                if let Some(Src::Node(from, _)) = step.inputs.get(2) {
+                    for_height[*from as usize] = true;
+                }
+            }
+        }
+        for n in (0..self.steps.len()).rev() {
+            if for_height[n] {
+                for input in &self.steps[n].inputs {
+                    if let Src::Node(from, _) = input {
+                        for_height[*from as usize] = true;
+                    }
+                }
+            }
+        }
+        let sloped = for_height.iter().any(|&h| h);
+        // A noise pattern's colour costs two more patterns; it is worked out only when a
+        // step or a target reads it.
+        let mut colour_read = vec![false; self.steps.len()];
+        for src in self.steps.iter().flat_map(|s| s.inputs.iter()).chain(targets.iter().map(|(t, _)| t)) {
+            if let Src::Node(from, 1) = *src {
+                colour_read[from as usize] = true;
+            }
+        }
+        let ops: Vec<Op> = self
+            .steps
+            .iter()
+            .zip(&colour_read)
+            .map(|(step, &read)| match step.op {
+                Op::Noise { placed, dimensions, normalize, .. } => Op::Noise { placed, dimensions, normalize, colour: read },
+                op => op,
+            })
+            .collect();
+        let ops = &ops[..];
         let rows = |from: usize, to: usize| -> Vec<Vec<u8>> {
             let mut out: Vec<Vec<u8>> = targets.iter().map(|_| Vec::with_capacity((to - from) * side * 4)).collect();
             let mut values = vec![[ZERO; OUTS]; self.steps.len()];
-            // A height's slope needs the steps worked out one pixel further each way too.
-            let sloped = self.steps.iter().zip(&needed).any(|(step, needed)| *needed && matches!(step.op, Op::Bump { .. }));
             let mut near = [values.clone(), values.clone()];
             let apart = 1.0 / side as f32;
             for y in from..to {
                 for x in 0..side {
                     let uv = [(x as f32 + 0.5) / side as f32, 1.0 - (y as f32 + 0.5) / side as f32];
                     if sloped {
-                        self.pixel(&needed, [uv[0] + apart, uv[1]], &mut near[0], None);
-                        self.pixel(&needed, [uv[0], uv[1] + apart], &mut near[1], None);
-                        self.pixel(&needed, uv, &mut values, Some((&near, apart)));
+                        self.pixel(ops, &for_height, [uv[0] + apart, uv[1]], &mut near[0], None);
+                        self.pixel(ops, &for_height, [uv[0], uv[1] + apart], &mut near[1], None);
+                        self.pixel(ops, &needed, uv, &mut values, Some((&near, apart)));
                     } else {
-                        self.pixel(&needed, uv, &mut values, None);
+                        self.pixel(ops, &needed, uv, &mut values, None);
                     }
                     for ((target, colour), out) in targets.iter().zip(&mut out) {
                         let v = match *target {
@@ -718,19 +756,34 @@ impl Program {
             }
             out
         };
-        let workers = std::thread::available_parallelism().map_or(1, |n| n.get()).min(side).max(1);
-        let band = side.div_ceil(workers);
-        let bands: Vec<Vec<Vec<u8>>> = std::thread::scope(|scope| {
+        // The rows are handed out a few at a time, each to the next worker free, so cores of
+        // different speeds all stay busy to the end; each pixel is worked out on its own, so
+        // the result does not depend on who works out which rows.
+        const ROWS: usize = 8;
+        let pieces = side.div_ceil(ROWS);
+        let workers = std::thread::available_parallelism().map_or(1, |n| n.get()).min(pieces).max(1);
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let mut done: Vec<(usize, Vec<Vec<u8>>)> = std::thread::scope(|scope| {
             let handles: Vec<_> = (0..workers)
-                .map(|w| {
-                    let rows = &rows;
-                    scope.spawn(move || rows((w * band).min(side), ((w + 1) * band).min(side)))
+                .map(|_| {
+                    let (rows, next) = (&rows, &next);
+                    scope.spawn(move || {
+                        let mut mine = Vec::new();
+                        loop {
+                            let piece = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if piece >= pieces {
+                                break mine;
+                            }
+                            mine.push((piece, rows(piece * ROWS, ((piece + 1) * ROWS).min(side))));
+                        }
+                    })
                 })
                 .collect();
-            handles.into_iter().map(|h| h.join().expect("a picture worker stopped")).collect()
+            handles.into_iter().flat_map(|h| h.join().expect("a picture worker stopped")).collect()
         });
+        done.sort_by_key(|(piece, _)| *piece);
         (0..targets.len())
-            .map(|t| Image { width: side, height: side, rgba: bands.iter().flat_map(|b| b[t].iter().copied()).collect() })
+            .map(|t| Image { width: side, height: side, rgba: done.iter().flat_map(|(_, piece)| piece[t].iter().copied()).collect() })
             .collect()
     }
 }
@@ -1099,7 +1152,8 @@ impl Builder<'_> {
                 }
                 let normalize = stored("NodeTexNoise", "normalize").unwrap_or(1) != 0;
                 let keys = ["W", "Scale", "Detail", "Roughness", "Lacunarity", "Distortion"].map(|key| find(node, key));
-                (Op::Noise { placed, dimensions: dimensions.clamp(1, 4) as u8, normalize }, std::iter::once(vector).chain(keys).collect())
+                // The colour is left out in `bake` when nothing reads it.
+                (Op::Noise { placed, dimensions: dimensions.clamp(1, 4) as u8, normalize, colour: true }, std::iter::once(vector).chain(keys).collect())
             }
             other => {
                 self.notes.insert(format!("the node {other} is not worked out; it counts as black"));
@@ -1203,8 +1257,14 @@ pub(crate) fn material_images(file: &Blend, material: u64, pictures: &mut Pictur
         let longest = program.pictures.iter().map(|p| p.width.max(p.height)).max().unwrap_or(BAKE_SIDE);
         let side = longest.clamp(64, BAKE_SIDE).next_power_of_two().min(BAKE_SIDE);
         let list: Vec<(Src, bool)> = targets.iter().map(|t| (t.1, t.2)).collect();
-        for ((i, _, _), image) in targets.iter().zip(program.bake(&list, side)) {
-            direct[*i] = Some(crate::png::encode(&image));
+        let baked = program.bake(&list, side);
+        // Each picture is compressed on its own thread.
+        let encoded: Vec<Vec<u8>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = baked.iter().map(|image| scope.spawn(move || crate::png::encode(image))).collect();
+            handles.into_iter().map(|h| h.join().expect("a picture worker stopped")).collect()
+        });
+        for ((i, _, _), bytes) in targets.iter().zip(encoded) {
+            direct[*i] = Some(bytes);
         }
     }
     let mut direct = direct.into_iter();

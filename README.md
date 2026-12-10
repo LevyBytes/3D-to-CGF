@@ -10,7 +10,7 @@ This is early work. Today it converts a Wavefront OBJ, binary glTF or `.blend` m
 skinned mesh with its material file, textures and animation, reads and checks existing
 files, exports them to glTF, and shows source and result side by side in a window.
 
-<p align="center"><img src=".github/readme-example.png" width="900" alt="The 3D to CGF window comparing Master Chief: the source model on the left and the converted .skin on the right, each with 39,251 vertices and 54,669 triangles"></p>
+<p align="center"><img src=".github/readme-example.png" width="900" alt="The 3D to CGF window comparing Master Chief: the Master Chief Mark VI collection of a .blend file on the left and the converted .skin on the right, each with 39,251 vertices and 54,669 triangles"></p>
 
 <p align="center"><em>Halo Infinite © Microsoft Corporation. This screenshot was created under Microsoft's "<a href="https://www.xbox.com/en-US/developers/rules">Game Content Usage Rules</a>" using assets from Halo Infinite, and it is not endorsed by or affiliated with Microsoft.</em></p>
 
@@ -414,6 +414,8 @@ The window shows a source model and its converted form side by side, moved by on
 **Convert…** opens a form for the source file, the collection to take when the source is a
 `.blend` file, the output folder, and optionally a skeleton to move the model onto and a
 bone mapping file; the result then shows beside its source, with the conversion's warnings.
+**Open source…** and **Open converted…** show a file on one side without converting it; for a
+`.blend` file a form lists its collections, and the one chosen is shown.
 **Animation…** plays an animation database on both sides in step, with a list to pick the
 clip. **Turn right side** turns the converted model a quarter turn, for when the skeleton
 it was moved onto faces another way than the source.
@@ -433,7 +435,7 @@ offers:
   run has taken, warnings, the models on each side);
 - `ui_click`: press a button by its label. A button that opens a file or folder chooser
   takes the path from `answer` instead of showing the system's dialog, so every step can be
-  driven; `wait: yes` waits for the work it starts;
+  driven; `wait: true` waits for the work it starts;
 - `ui_set`: type into a field, or pick an entry of a list (the command, a `.blend` file's
   collection, the animation clip);
 - `ui_key`: press a key; Escape closes the open form or warnings list;
@@ -442,6 +444,12 @@ offers:
 
 The window acts on these exactly as on a person's clicks, through its own buttons and
 fields. The program ends when the MCP input ends.
+
+Both servers speak MCP versions 2025-11-25, 2025-06-18, 2025-03-26 and 2024-11-05. Each
+tool says in its annotations whether it only reads or writes files. The `ui_` tools that
+describe the window also give that description as structured content. A call that carries a
+progress token is sent what the work is doing as it changes, such as "Working out material
+7 of 23".
 
 The compare view is adapted from the viewer in StarBreaker; its licence is in
 `app/THIRD_PARTY/StarBreaker-LICENSE.txt`.
