@@ -102,10 +102,14 @@ function drivenAnswer(): { answer: string | null } | null {
   return { answer };
 }
 
+/** Every file chooser offers all files too, after its own types. */
+const ALL_FILES = { name: "All files", extensions: ["*"] };
+
 export async function pickFile(title: string, name: string, extensions: string[]): Promise<string | null> {
   const given = drivenAnswer();
   if (given) return given.answer;
-  const picked = await open({ title, multiple: false, filters: [{ name, extensions }] });
+  const filters = extensions.includes("*") ? [ALL_FILES] : [{ name, extensions }, ALL_FILES];
+  const picked = await open({ title, multiple: false, filters });
   return typeof picked === "string" ? picked : null;
 }
 
