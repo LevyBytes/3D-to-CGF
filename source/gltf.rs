@@ -451,6 +451,7 @@ pub fn parse(data: &[u8]) -> Result<Model> {
                 metal: if factor > 0.0 { both.clone() } else { None },
                 metal_fixed: if both.is_some() { 0 } else { (factor.clamp(0.0, 1.0) * 255.0 + 0.5) as u8 },
                 roughness: both,
+                name: None,
             });
         }
     }
@@ -485,6 +486,7 @@ pub fn parse(data: &[u8]) -> Result<Model> {
     }
 
     let mut rig: Option<Rig> = None;
+    let mut any_colour = false;
     for index in order {
         let node = file.item("nodes", index)?;
         let world = worlds[index].expect("every node in the order was placed");
@@ -505,6 +507,19 @@ pub fn parse(data: &[u8]) -> Result<Model> {
             };
             let uvs = match attributes.get("TEXCOORD_0").and_then(Value::as_usize) {
                 Some(a) => Some(file.accessor(a, 2)?).filter(|u| u.len() == count * 2),
+                None => None,
+            };
+            // Linear red, green, blue and, for four components, alpha.
+            let colours = match attributes.get("COLOR_0").and_then(Value::as_usize) {
+                Some(a) => {
+                    let width = if file.item("accessors", a)?.get("type").and_then(Value::as_str) == Some("VEC3") { 3 } else { 4 };
+                    let values = file.accessor(a, width)?;
+                    if values.len() != count * width {
+                        return Err(Error::new(0, "a primitive's colours do not match its vertices"));
+                    }
+                    any_colour = true;
+                    Some((values, width))
+                }
                 None => None,
             };
             // Up to two sets of four bone numbers and weights, when the node has a skin.
@@ -561,6 +576,10 @@ pub fn parse(data: &[u8]) -> Result<Model> {
                 let n = normals.as_ref().map_or([0.0; 3], |n| turn(normal(&place, [n[i * 3], n[i * 3 + 1], n[i * 3 + 2]])));
                 model.mesh.normals.push(n);
                 model.mesh.uvs.push(uvs.as_ref().map_or([0.0; 2], |u| [u[i * 2], u[i * 2 + 1]]));
+                model.mesh.colors.push(colours.as_ref().map_or([255; 4], |(c, width)| {
+                    let at = i * width;
+                    crate::mesh::colour_from_linear([c[at], c[at + 1], c[at + 2], if *width == 4 { c[at + 3] } else { 1.0 }])
+                }));
                 // A vertex with no weights rides the first bone.
                 let (joints, weights) = crate::encode::weights(&pairs);
                 model.mesh.joints.push(joints);
@@ -604,6 +623,10 @@ pub fn parse(data: &[u8]) -> Result<Model> {
     }
     if model.mesh.uvs.iter().all(|uv| *uv == [0.0; 2]) {
         model.mesh.uvs.clear();
+    }
+    // Meshes without colours of their own are white beside those with them.
+    if !any_colour {
+        model.mesh.colors.clear();
     }
     model.mesh.parts.retain(|p| !p.indices.is_empty());
     match rig {
@@ -658,6 +681,34 @@ mod tests {
         assert_eq!(model.mesh.normals[0], [0.0, 0.0, 1.0]);
         assert_eq!(model.mesh.parts[0].indices, vec![0, 1, 2]);
         assert_eq!(model.mesh.parts[1].indices, vec![4, 6, 7]);
+        // No colours in, none out.
+        assert!(model.mesh.colors.is_empty());
+    }
+
+    #[test]
+    fn vertex_colours_read_back_through_our_own_export() {
+        let mut source = quad();
+        source.colors = vec![[255, 0, 0, 255], [0, 128, 255, 64], [1, 2, 3, 4], [255; 4]];
+        let model = parse(&to_glb(&source, None, "quad", &[], &[])).unwrap();
+        assert_eq!(model.mesh.colors.len(), model.mesh.positions.len());
+        // Stored as linear values and turned back: every byte comes back as it was.
+        assert_eq!(&model.mesh.colors[..4], &source.colors[..]);
+        // A mesh whose colours are all white exports none, whatever their alpha.
+        source.colors = vec![[255, 255, 255, 254]; 4];
+        assert!(!String::from_utf8_lossy(&to_glb(&source, None, "quad", &[], &[])).contains("COLOR_0"));
+    }
+
+    #[test]
+    fn three_component_byte_colours_are_read() {
+        // One triangle with normalized unsigned byte colours, three per vertex, padded to 4.
+        let mut bin = triangle_bin();
+        bin.extend_from_slice(&[255, 0, 0, 0, 0, 255, 0, 0, 0, 0, 255, 0]);
+        let json = r#"{"asset":{"version":"2.0"},"scene":0,"scenes":[{"nodes":[0]}],"nodes":[{"mesh":0}],
+        "meshes":[{"primitives":[{"attributes":{"POSITION":0,"COLOR_0":1}}]}],
+        "buffers":[{"byteLength":48}],"bufferViews":[{"buffer":0,"byteLength":36},{"buffer":0,"byteOffset":36,"byteLength":12,"byteStride":4}],
+        "accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"},{"bufferView":1,"componentType":5121,"normalized":true,"count":3,"type":"VEC3"}]}"#;
+        let model = parse(&glb(json, &bin)).unwrap();
+        assert_eq!(model.mesh.colors, vec![[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255]]);
     }
 
     #[test]

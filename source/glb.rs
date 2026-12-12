@@ -162,6 +162,13 @@ pub fn to_glb(mesh: &Mesh, skeleton: Option<&Skeleton>, name: &str, images: &[Im
         let uvs: Vec<f32> = mesh.uvs.iter().flatten().copied().collect();
         let _ = write!(attributes, ",\"TEXCOORD_0\":{}", b.floats(&uvs, "VEC2", 2, false));
     }
+    // Stored meshes carry a colour on every vertex, white when it means nothing, with an
+    // alpha that numbers the sub-material (see `build::material_alpha`). Colours are written
+    // only when one is not white, as linear values the way glTF holds them.
+    if mesh.colors.len() == count && mesh.colors.iter().any(|c| c[..3] != [255; 3]) {
+        let colours: Vec<f32> = mesh.colors.iter().flat_map(|c| crate::mesh::colour_to_linear(*c)).collect();
+        let _ = write!(attributes, ",\"COLOR_0\":{}", b.floats(&colours, "VEC4", 4, false));
+    }
 
     let bones = skeleton.map_or(0, |s| s.bones.len());
     let skinned = bones > 0
@@ -233,7 +240,8 @@ pub fn to_glb(mesh: &Mesh, skeleton: Option<&Skeleton>, name: &str, images: &[Im
             None => surface.push_str("\"metallicFactor\":0,\"roughnessFactor\":0.7"),
         }
         let normal = picture(&mut b, &found.normal).map_or(String::new(), |t| format!(",\"normalTexture\":{{\"index\":{t}}}"));
-        materials.push(format!("{{\"name\":\"slot {s}\",\"pbrMetallicRoughness\":{{{surface}}}{normal}}}"));
+        let name = found.name.as_deref().filter(|n| !n.is_empty()).map_or_else(|| json_text(&format!("slot {s}")), json_text);
+        materials.push(format!("{{\"name\":{name},\"pbrMetallicRoughness\":{{{surface}}}{normal}}}"));
     }
     let textures = if pictures.is_empty() {
         String::new()
@@ -298,18 +306,19 @@ pub fn to_glb(mesh: &Mesh, skeleton: Option<&Skeleton>, name: &str, images: &[Im
 
         // Keys are places relative to the parent bone, as the bone nodes are.
         let mut clips = Vec::new();
-        let mut shared_times: std::collections::HashMap<Vec<u16>, usize> = std::collections::HashMap::new();
+        // Times are shared between tracks with the same frames and frame rate.
+        let mut shared_times: std::collections::HashMap<(u32, Vec<u16>), usize> = std::collections::HashMap::new();
         for motion in motions {
             let fps = if motion.fps > 0.0 { motion.fps } else { 30.0 };
             let (mut samplers, mut channels) = (Vec::new(), Vec::new());
             for keys in &motion.bones {
                 let Some(bone) = skeleton.bones.iter().position(|bone| bone.controller_id == keys.bone) else { continue };
-                let mut times = |b: &mut Builder, frames: Vec<u16>| match shared_times.get(&frames) {
+                let mut times = |b: &mut Builder, frames: Vec<u16>| match shared_times.get(&(fps.to_bits(), frames.clone())) {
                     Some(&accessor) => accessor,
                     None => {
                         let seconds: Vec<f32> = frames.iter().map(|&f| f as f32 / fps).collect();
                         let accessor = b.plain(&seconds, "SCALAR", 1, true);
-                        shared_times.insert(frames, accessor);
+                        shared_times.insert((fps.to_bits(), frames), accessor);
                         accessor
                     }
                 };
@@ -418,6 +427,9 @@ mod tests {
         let json = json_of(&glb);
         assert!(json.contains("\"name\":\"tri \\\"x\\\"\""));
         assert!(json.contains("\"slot 7\""));
+        let mut images = vec![Images::default(); 8];
+        images[7].name = Some("vdl_mouth_m".into());
+        assert!(json_of(&to_glb(&triangle(), None, "tri", &images, &[])).contains("\"name\":\"vdl_mouth_m\""), "a material's own name is kept");
         assert!(!json.contains("skins"));
         // Z up becomes Y up: (0, 2, 3) is written as (0, 3, -2).
         assert!(json.contains("\"min\":[0.0, 0.0, -2.0],\"max\":[1.0, 3.0, 0.0]"));

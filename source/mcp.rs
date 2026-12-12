@@ -48,6 +48,14 @@ fn about(name: &str) -> Option<(&'static str, Hints)> {
     Some(match name {
         "fit_clips" => ("Fit clips to a mesh", WRITES),
         "author" => ("Make clips from key poses", WRITES),
+        "parts" => ("Prune, add or swap mesh parts", WRITES),
+        "look" => ("Measure and picture clip frames", WRITES),
+        "helpers" => ("Add helper nodes to a model", WRITES),
+        "material_from" => ("Material file from source materials", WRITES),
+        "see_through" => ("Gaps in worn meshes", READS),
+        "rig" => ("Put a posed mesh on a skeleton", WRITES),
+        "check_skeleton" => ("Check a skeleton against its meshes", WRITES),
+        "parts_list" => ("List a mesh's parts", READS),
         "package" => ("Lay out converted files", WRITES),
         "reshape" => ("Reshape a skeleton", WRITES),
         "animation_folder" => ("Change animation folders", WRITES),
@@ -144,7 +152,7 @@ pub struct Tool {
 }
 
 /// Every tool, in the order a form lists them.
-pub const TOOLS: [Tool; 23] = [
+pub const TOOLS: [Tool; 31] = [
     Tool {
         name: "fit_clips",
         description: "Write copies of animation databases fitted to a skinned mesh: where a foot would pass below the ground the ankle is raised and the knee bends to carry it. With made_for the clips are carried onto the mesh's own skeleton first; with own_clips its helper bones are keyed by rules learned from its own clips.",
@@ -175,7 +183,82 @@ pub const TOOLS: [Tool; 23] = [
         optional: &[
             ("played_on", "file:chr", "The mesh's own full skeleton, when the mesh file holds only the bones it is bound to."),
             ("other_meshes", "folder", "A folder of the character's other meshes, whose bones are kept too."),
+            ("standalone", "folder", "A data folder to write each clip into as a single-clip file (.caf) at its own path, in place of the database, for loose files."),
+            ("attached", "file:chr", "A skeleton joined to the mesh's where bone names meet (a head's own), whose other bones the script can key, such as the jaw."),
         ],
+    },
+    Tool {
+        name: "check_skeleton",
+        description: "Check a skeleton file (.chr) against skinned meshes bound to it: list each bone it rests at another place or turn than the meshes were bound to (helper bones, typically, which bend forearms and shoulders under clips that do not key them), worst first, and write a copy of the skeleton file with those bones resting where the meshes are bound.",
+        arguments: &[
+            ("skeleton", "file:chr", "The skeleton file (.chr)."),
+            ("output", "save:chr", "The corrected copy to write."),
+            ("meshes", "text", "The skinned meshes (.skin) bound to it, separated by ; or new lines."),
+        ],
+        optional: &[("own_clips", "path", "The skeleton's own clips, to say which of those bones they key.")],
+    },
+    Tool {
+        name: "rig",
+        description: "Put a posed static mesh (a statue baked from skinned meshes, as .glb or .obj) on a skeleton, as a plan file says: skeleton <file.chr>, and match <material> with <mesh.skin> [<its material>] for each part made from a skinned mesh vertex for vertex. Parts are matched by texture coordinates, the matches give each bone's posed place, every vertex is weighted (matched ones as their skinned mesh, others from the nearest matched) and carried back to the skeleton's rest. Writes a skinned .glb to convert.",
+        arguments: &[
+            ("model", "file:glb,obj", "The posed static mesh."),
+            ("plan", "file:txt", "The plan file."),
+            ("output", "save:glb", "The skinned .glb to write."),
+        ],
+        optional: &[],
+    },
+    Tool {
+        name: "see_through",
+        description: "List the bones of skinned meshes worn together (on one skeleton) that can be seen from outside through gaps in them, square to the bone, such as armour without a body under it: the share of directions and which way.",
+        arguments: &[("meshes", "text", "The skinned meshes (.skin), separated by ; or new lines; those after the first are carried onto its skeleton by bone names.")],
+        optional: &[],
+    },
+    Tool {
+        name: "material_from",
+        description: "Write a material file (.mtl) for a mesh (.skin or .cgf) from source material files: for each sub-material of the mesh's own material file, in its order, the sub-material of the same name from the first source that has it, with all its textures and settings. Names no source has are kept as the mesh's file has them and listed.",
+        arguments: &[
+            ("mesh", "file:skin,cgf", "The mesh whose material file gives the names and order."),
+            ("output", "save:mtl", "The material file to write."),
+            ("sources", "text", "The source material files (.mtl), separated by ; or new lines."),
+        ],
+        optional: &[],
+    },
+    Tool {
+        name: "helpers",
+        description: "List a static mesh's (.cgf) helper nodes, points such as grips the game finds by name; or, with a list and an output, add, replace and remove them. List lines: <name> <x> <y> <z> [<forward> <right> <left turn>] (metres and degrees in the model's space), <name> from <other.cgf> [<its name>] (as another model has it), or -<name> (take it away). The .cgfm is copied beside the output.",
+        arguments: &[("model", "file:cgf", "The static mesh (.cgf).")],
+        optional: &[("list", "file:txt", "The helpers to add, replace or take away."), ("output", "save:cgf", "The static mesh to write, with the list.")],
+    },
+    Tool {
+        name: "look",
+        description: "Look at a clip on a skinned mesh without the game: for chosen frames (five spread over the clip by default), where the hips, head, hands and feet are and how low and high the posed mesh goes, and a PNG picture of each (front and side views with the ground line) written to a folder; then each arm's and leg's joint angles, reach and warnings over the whole clip.",
+        arguments: &[
+            ("mesh", "file:skin", "The skinned mesh (.skin)."),
+            ("animation", "file:dba,caf", "The animation database or single-clip file."),
+            ("output_folder", "folder", "The folder to write the pictures to."),
+        ],
+        optional: &[
+            ("clip", "text", "The clip's name, of a database with several (the first when left out)."),
+            ("frames", "text", "Frame numbers, such as 0,10,20."),
+            ("own_clips", "path", "The skeleton's own clips, to measure wrists, reach and stretch against."),
+            ("played_on", "file:chr", "The mesh's own full skeleton, when the mesh file holds only the bones it is bound to."),
+        ],
+    },
+    Tool {
+        name: "parts_list",
+        description: "List the parts of a skinned mesh (.skin): each sub-material and the largest connected pieces, with their vertices, triangles, box and the bones they mostly hang on, for choosing parts to prune, add or swap.",
+        arguments: &[("mesh", "file:skin", "The skinned mesh (.skin).")],
+        optional: &[],
+    },
+    Tool {
+        name: "parts",
+        description: "Prune parts of a skinned mesh, add parts of other skinned meshes, or swap one for the other, as a plan file says (lines: prune <choice>; add <other.skin> [<choice>] [in place]; swap <choice> with <other.skin> [<choice>] [in place]; material <file.mtl>). A choice is all, material <name or number>, bone <name>, box <x0 y0 z0 x1 y1 z1> or piece <number>, joined with and. An added part keeps its skinning and is carried onto this mesh's skeleton by its bones; bones and sub-materials this mesh lacks are added. Writes the mesh, its .skinm, and a material file beside it when sub-materials were added.",
+        arguments: &[
+            ("mesh", "file:skin", "The skinned mesh to change (.skin)."),
+            ("plan", "file:txt", "The plan of prune, add and swap lines."),
+            ("output", "save:skin", "The skinned mesh to write (.skin)."),
+        ],
+        optional: &[],
     },
     Tool {
         name: "package",
@@ -264,7 +347,12 @@ pub const TOOLS: [Tool; 23] = [
             ("skeleton", "text", "The skeleton's path in the data, such as one own_skeleton wrote."),
             ("skins", "text", "The skinned meshes' paths in the data, separated by ';' or new lines, each optionally mesh=material."),
         ],
-        optional: &[("source", "path", "The game's data: its large archive (.p4k, read only) or a data folder, to check the names against."), KEY_FROM],
+        optional: &[
+            ("source", "path", "The game's data: its large archive (.p4k, read only) or a data folder, to check the names against."),
+            ("pendulum", "text", "Name beginnings of bone chains (such as strands parts made) to swing as pendulums, separated by ';'. The skeleton file is read under the output folder."),
+            ("proxies", "text", "Bones to put collision proxies on, separated by ';', each fitted to the flesh of the skinned meshes under the output folder that hangs on it. The pendulums collide with them, and a check reports strand bones that start inside a proxy and flesh within a strand's reach that no proxy covers."),
+            KEY_FROM,
+        ],
     },
     Tool {
         name: "collisions",
@@ -358,6 +446,8 @@ pub const TOOLS: [Tool; 23] = [
             ("collection", "text", "The collection to take from a .blend file, as the list tool names it."),
             ("texture_folder", "text", "The folder the textures will sit in where the files are used, written before each texture's name in the material file."),
             ("layers", "folder", "A folder that holds a layer library (layer files under materials/layers); each textured material then becomes a layered material built from those layers."),
+            ("materials", "text", "Source material files (.mtl), separated by ; or new lines. Each material is taken, by name, from the first source that has it, with its textures and settings, in the mesh's order."),
+            ("body", "file:skin", "A skinned body to put under a skinned model, such as under armour made without one; it must hang only on bones the model's skeleton has."),
             ("height", "number", "How tall the model should stand, in metres, such as 2.18. A static mesh is scaled to it; for a mesh moved onto a skeleton the scale factor is reported and a second set of files is written at that height on an enlarged copy of the skeleton."),
         ],
     },
@@ -474,7 +564,7 @@ fn run_tool(name: &str, arguments: &Value) -> Result<String, String> {
             let options = tools::FitOptions { scale, rename, made_for: optional_path("made_for"), played_on: optional_path("played_on"), other_meshes: optional_path("other_meshes"), own_clips: optional_path("own_clips") };
             tools::fit_clips(values[0], values[1], values[2], &options)
         }
-        "author" => tools::author(values[0], values[1], values[2], values[3], values[4], optional_path("played_on"), optional_path("other_meshes")),
+        "author" => tools::author(values[0], values[1], values[2], values[3], values[4], optional_path("played_on"), optional_path("other_meshes"), optional_path("standalone"), optional_path("attached")),
         "package" => {
             let animations = match (text("animation_folder"), text("animation_path")) {
                 (Some(folder), Some(path)) => Some((folder.into(), path.to_string())),
@@ -520,6 +610,8 @@ fn run_tool(name: &str, arguments: &Value) -> Result<String, String> {
                 skeleton: text("skeleton").unwrap_or_default(),
                 skins: &skins,
                 source: optional_path("source"),
+                proxies: &text("proxies").map(|p| p.split([';', ',', '\n']).map(str::trim).filter(|s| !s.is_empty()).map(String::from).collect::<Vec<_>>()).unwrap_or_default(),
+                pendulums: &text("pendulum").map(|p| p.split([';', ',', '\n']).map(str::trim).filter(|s| !s.is_empty()).map(String::from).collect::<Vec<_>>()).unwrap_or_default(),
             })
         }
         "collisions" => crate::pack::collisions(values[0], values[1]),
@@ -537,6 +629,32 @@ fn run_tool(name: &str, arguments: &Value) -> Result<String, String> {
         "texture" => tools::texture(values[0], values[1]),
         "list" => report::list_source(values[0]).map_err(io_error),
         "inspect" => report::inspect(values[0]).map_err(io_error),
+        "parts_list" => tools::parts_list(values[0]),
+        "check_skeleton" => {
+            let meshes = tools::paths(&words(2));
+            if meshes.is_empty() {
+                return Err("check_skeleton needs at least one mesh".into());
+            }
+            tools::check_skeleton(values[0], values[1], &meshes, optional_path("own_clips"))
+        }
+        "rig" => tools::rig(values[0], values[1], values[2]),
+        "see_through" => {
+            let skins = tools::paths(&words(0));
+            if skins.is_empty() {
+                return Err("see_through needs at least one mesh".into());
+            }
+            tools::see_through(&skins)
+        }
+        "material_from" => {
+            let sources = tools::paths(&words(2));
+            if sources.is_empty() {
+                return Err("material_from needs at least one source".into());
+            }
+            tools::material_from(values[0], values[1], &sources)
+        }
+        "helpers" => tools::helpers(values[0], optional_path("list"), optional_path("output")),
+        "look" => tools::look(values[0], values[1], values[2], text("clip"), text("frames"), optional_path("own_clips"), optional_path("played_on")),
+        "parts" => tools::parts(values[0], values[1], values[2]),
         "round_trip" => {
             let result = report::round_trip(values[0]).map_err(io_error)?;
             let mut text = result.summary();
@@ -553,6 +671,8 @@ fn run_tool(name: &str, arguments: &Value) -> Result<String, String> {
             let options = report::ConvertOptions { skeleton: path("skeleton"), bones: path("bones"),
                 collection: collection.map(String::from),
                 layers: path("layers"),
+                materials: tools::paths(arguments.get("materials").and_then(Value::as_str).unwrap_or("")),
+                body: path("body"),
                 texture_folder: arguments.get("texture_folder").and_then(Value::as_str).filter(|v| !v.is_empty()).map(String::from),
                 height: match arguments.get("height") {
                     None => None,

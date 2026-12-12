@@ -26,13 +26,16 @@ pub struct Images {
     pub metal: Option<Vec<u8>>,
     /// The metal share out of 255 when there is no metal picture.
     pub metal_fixed: u8,
+    /// The material's own name, when the source gives one.
+    pub name: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Mesh {
     pub positions: Vec<[f32; 3]>,
     pub uvs: Vec<[f32; 2]>,
-    /// Red, green, blue, alpha.
+    /// Red, green, blue, alpha: the colour channels sRGB-encoded, as painted vertex colours
+    /// are kept, and alpha as it is. Empty when the mesh has no vertex colours.
     pub colors: Vec<[u8; 4]>,
     pub normals: Vec<[f32; 3]>,
     /// Tangent direction, and +1 or -1 for the bitangent's side.
@@ -44,6 +47,19 @@ pub struct Mesh {
     /// Weights out of 255, matching `joints`.
     pub weights: Vec<[u8; 8]>,
     pub parts: Vec<Part>,
+}
+
+/// A linear colour (red, green, blue, alpha, each 0 to 1) as a vertex colour of `Mesh::colors`.
+pub fn colour_from_linear(c: [f32; 4]) -> [u8; 4] {
+    let byte = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let srgb = |v: f32| byte(crate::shade::linear_to_srgb(v));
+    [srgb(c[0]), srgb(c[1]), srgb(c[2]), byte(c[3])]
+}
+
+/// A vertex colour of `Mesh::colors` as a linear colour, the inverse of `colour_from_linear`.
+pub fn colour_to_linear(c: [u8; 4]) -> [f32; 4] {
+    let table = crate::shade::srgb_to_linear();
+    [table[c[0] as usize], table[c[1] as usize], table[c[2] as usize], c[3] as f32 / 255.0]
 }
 
 /// A 16-bit float as a 32-bit one.

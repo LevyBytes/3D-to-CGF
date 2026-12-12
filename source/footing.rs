@@ -226,6 +226,43 @@ fn lowest(leg: &Leg, world: &[Transform]) -> f32 {
     low
 }
 
+/// The feet-lock bones a skeleton's parameters name (`FeetLock_Definition`: `Target` for
+/// each leg), with the foot each follows. Human and creature skeletons alike use these names.
+const FEET_LOCKS: [(&str, &str); 2] = [("RightFoot_IKLock", "RightFoot"), ("LeftFoot_IKLock", "LeftFoot")];
+
+/// A clip with its feet-lock bones keyed on every frame to their feet's place and rotation,
+/// as the game's own clips key them. Without these tracks the engine holds each foot at its
+/// lock bone's rest place, so a foot the clip lifts stays on the ground and the leg
+/// stretches (measured on a creature skeleton: a foot at 1.33 m held at 0.12 m). A clip is returned
+/// as it is when the skeleton has no such bones; tracks it had for them are replaced.
+pub fn feet_locks(skeleton: &Skeleton, motion: &Motion) -> Motion {
+    let find = |name: &str| skeleton.bones.iter().position(|b| b.name.eq_ignore_ascii_case(name));
+    let pairs: Vec<(usize, usize)> = FEET_LOCKS.iter().filter_map(|(lock, foot)| Some((find(lock)?, find(foot)?))).collect();
+    let Some(last) = motion.bones.iter().flat_map(|b| b.rotations.iter().map(|k| k.0).chain(b.positions.iter().map(|k| k.0))).max() else { return motion.clone() };
+    if pairs.is_empty() {
+        return motion.clone();
+    }
+    let locks: Vec<u32> = pairs.iter().map(|(lock, _)| skeleton.bones[*lock].controller_id).collect();
+    let mut out = motion.clone();
+    out.bones.retain(|b| !locks.contains(&b.bone));
+    let tr = tracks(skeleton, motion);
+    let mut keys: Vec<BoneKeys> = locks.iter().map(|&bone| BoneKeys { bone, rotations: Vec::new(), positions: Vec::new() }).collect();
+    for frame in 0..=last {
+        let world = pose(skeleton, &tr, frame as f32);
+        for ((lock, foot), keys) in pairs.iter().zip(&mut keys) {
+            let above = match skeleton.bones[*lock].parent {
+                Some(p) => world[p as usize].clone(),
+                None => Transform { rotation: [0.0, 0.0, 0.0, 1.0], position: [0.0; 3] },
+            };
+            let back = conjugate(above.rotation);
+            keys.rotations.push((frame, unit(multiply(back, world[*foot].rotation))));
+            keys.positions.push((frame, rotate(back, sub(world[*foot].position, above.position))));
+        }
+    }
+    out.bones.extend(keys);
+    out
+}
+
 pub(crate) fn tracks<'a>(skeleton: &Skeleton, motion: &'a Motion) -> Vec<Option<&'a BoneKeys>> {
     skeleton.bones.iter().map(|b| motion.bones.iter().find(|k| k.bone == b.controller_id)).collect()
 }
@@ -472,5 +509,47 @@ mod tests {
         let fitted = fit(&mesh, &skeleton, &motion);
         assert_eq!(fitted.raised, 0);
         assert_eq!(fitted.motion, motion);
+    }
+
+    #[test]
+    fn the_feet_locks_follow_the_feet() {
+        let rest = |p: V3| Transform { rotation: [0.0, 0.0, 0.0, 1.0], position: p };
+        let bones: Vec<(String, Option<u32>, Transform)> = [
+            ("World", None, [0.0, 0.0, 0.0]),
+            ("Hips", Some(0), [0.0, 0.0, 1.0]),
+            ("RightUpLeg", Some(1), [0.1, 0.0, 0.95]),
+            ("RightLeg", Some(2), [0.1, 0.0, 0.5]),
+            ("RightFoot", Some(3), [0.1, 0.0, 0.1]),
+            ("RightFoot_IKLock", Some(0), [0.1, 0.0, 0.1]),
+        ]
+        .iter()
+        .map(|(n, p, at)| (n.to_string(), *p, rest(*at)))
+        .collect();
+        let skeleton = Skeleton::from_world(&bones).unwrap();
+        // The hips rise half a metre over ten frames, the thigh swings forward.
+        let hips = skeleton.bones[1].controller_id;
+        let thigh = skeleton.bones[2].controller_id;
+        let motion = Motion {
+            name: "lift".into(),
+            fps: 30.0,
+            bones: vec![
+                BoneKeys { bone: hips, rotations: vec![], positions: vec![(0, [0.0, 0.0, 1.0]), (10, [0.0, 0.0, 1.5])] },
+                BoneKeys { bone: thigh, rotations: vec![(0, [0.0, 0.0, 0.0, 1.0]), (10, turn([1.0, 0.0, 0.0], 0.8))], positions: vec![] },
+            ],
+        };
+        let locked = feet_locks(&skeleton, &motion);
+        assert_eq!(locked.bones.len(), 3);
+        let tr = tracks(&skeleton, &locked);
+        for frame in [0.0, 4.0, 10.0] {
+            let world = pose(&skeleton, &tr, frame);
+            assert!(length(sub(world[5].position, world[4].position)) < 1e-5, "frame {frame}: {:?} {:?}", world[5].position, world[4].position);
+            let same: f32 = (0..4).map(|k| world[5].rotation[k] * world[4].rotation[k]).sum();
+            assert!(same.abs() > 0.99999);
+        }
+        // Done again, the tracks are replaced, not added twice.
+        assert_eq!(feet_locks(&skeleton, &locked).bones.len(), 3);
+        // A skeleton without locks gets the clip back as it was.
+        let plain = Skeleton::from_world(&bones[..5]).unwrap();
+        assert_eq!(feet_locks(&plain, &motion), motion);
     }
 }

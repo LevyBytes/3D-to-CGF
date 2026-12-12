@@ -56,6 +56,10 @@ fn index(word: &str, len: usize, line: usize) -> Result<Option<usize>> {
 /// Parse OBJ text. Errors carry the line number in place of a byte offset.
 pub fn parse(text: &str) -> Result<Model> {
     let (mut positions, mut uvs, mut normals) = (Vec::new(), Vec::new(), Vec::new());
+    // A colour after a position's three numbers (`v x y z r g b`, red to blue from 0 to 1 as
+    // painted, an alpha after them if any), white where a position has none.
+    let mut colours: Vec<[u8; 4]> = Vec::new();
+    let mut any_colour = false;
     let mut model = Model::default();
     // A corner without a normal of its own is also told apart by its smoothing key, so a flat
     // face gets corners of its own.
@@ -78,7 +82,18 @@ pub fn parse(text: &str) -> Result<Model> {
         let Some(keyword) = words.next() else { continue };
         let rest: Vec<&str> = words.collect();
         match keyword {
-            "v" => positions.push(turn(numbers::<3>(&rest, line)?)),
+            "v" => {
+                positions.push(turn(numbers::<3>(&rest, line)?));
+                // Four numbers are a position and its weight; six or seven carry a colour.
+                colours.push(if rest.len() >= 6 {
+                    let [r, g, b] = numbers::<3>(&rest[3..], line)?;
+                    let a = if rest.len() >= 7 { numbers::<1>(&rest[6..], line)?[0] } else { 1.0 };
+                    any_colour = true;
+                    [r, g, b, a].map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8)
+                } else {
+                    [255; 4]
+                });
+            }
             "vt" => {
                 let [u, v] = numbers::<2>(&rest, line)?;
                 uvs.push([u, 1.0 - v]);
@@ -134,6 +149,7 @@ pub fn parse(text: &str) -> Result<Model> {
                     let next = model.mesh.positions.len() as u32;
                     let vertex = *corners.entry((p, t, n, n.is_none().then_some(key))).or_insert_with(|| {
                         model.mesh.positions.push(positions[p]);
+                        model.mesh.colors.push(colours[p]);
                         model.mesh.uvs.push(t.map_or([0.0; 2], |t| uvs[t]));
                         model.mesh.normals.push(n.map_or([0.0; 3], |n| normals[n]));
                         smoothing.push((p, key));
@@ -181,6 +197,9 @@ pub fn parse(text: &str) -> Result<Model> {
     }
     if !any_uv {
         model.mesh.uvs.clear();
+    }
+    if !any_colour {
+        model.mesh.colors.clear();
     }
     model.mesh.parts.retain(|p| !p.indices.is_empty());
     Ok(model)
@@ -231,6 +250,14 @@ f -4/1/1 -2/3/1 -1/4/1
         assert!(model.mesh.uvs.is_empty());
         // No normals in the file: the face's own, OBJ +Z being -Y here.
         assert!(model.mesh.normals.iter().all(|n| *n == [0.0, -1.0, 0.0]));
+    }
+
+    #[test]
+    fn colours_after_positions_are_kept() {
+        let model = parse("v 0 0 0 1 0 0\nv 1 0 0 0 0.5 1 0.25\nv 1 1 0\nf 1 2 3\n").unwrap();
+        assert_eq!(model.mesh.colors, vec![[255, 0, 0, 255], [0, 128, 255, 64], [255; 4]]);
+        // A file without colours leaves them out, so the mesh is written white as before.
+        assert!(parse("v 0 0 0\nv 1 0 0\nv 1 1 0 1\nf 1 2 3\n").unwrap().mesh.colors.is_empty());
     }
 
     /// Two faces folded along the edge from (0,0,0) to (0,1,0), one facing +Z, one +X.

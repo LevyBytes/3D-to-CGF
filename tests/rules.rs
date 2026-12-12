@@ -135,7 +135,7 @@ fn links_to_the_repository_use_its_exact_name() {
 #[test]
 fn the_repository_never_names_the_game() {
     // CRC-32 of the words, lower case with spaces removed, so this file does not publish them.
-    const NEVER: [u32; 3] = [0xa9531729, 0x62b76ba1, 0x0a955a9d];
+    const NEVER: [u32; 4] = [0xa9531729, 0x62b76ba1, 0x0a955a9d, 0x074c4593];
     let mut found = Vec::new();
     for (path, text) in text_files() {
         let named = format!("{}\n{}", path.display(), text).to_lowercase();

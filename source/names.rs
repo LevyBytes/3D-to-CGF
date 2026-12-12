@@ -40,6 +40,8 @@ pub mod chunk {
             PHYSICAL_HIERARCHY => "PhysicalHierarchy",
             CLIP_DATA => "ClipData",
             CLIP_INDEX => "ClipIndex",
+            SINGLE_CLIP => "SingleClip",
+            SINGLE_CLIP_INFO => "SingleClipInfo",
             BLEND_SHAPES => "BlendShapes",
             BLEND_SHAPES_GPU => "BlendShapesGpu",
             PROTOS_INFO => "ProtosInfo",

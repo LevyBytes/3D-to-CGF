@@ -138,6 +138,24 @@ pub fn database(motions: &[Motion], folder: &str) -> Result<(ClipData, ClipIndex
     Ok((data, index))
 }
 
+/// The two chunks of a single-clip file (`.caf`) holding `motion`: the clip's 48 bytes of
+/// facts (chunk 0x4733C6ED, as an entry of a clip index without its name) and its block
+/// (chunk 0xA9496CB5). The block is the clip's block in a database with `#caf` in place of
+/// `#dba` and 0xFFFF in place of 0xAA55, as shipped single-clip files have it; the engine
+/// streams such a clip from a loose file, where it registers a loose database for no one.
+pub fn single(motion: &Motion) -> Result<(Vec<u8>, Vec<u8>)> {
+    let (data, index) = database(std::slice::from_ref(motion), "single")?;
+    let bytes = data.write()?;
+    let total = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
+    let mut block = bytes[4..4 + total].to_vec();
+    if block.len() < HEADER || &block[..4] != CLIP_MARK {
+        return Err(Error::new(0, "the clip block is not laid out as expected"));
+    }
+    block[..4].copy_from_slice(SINGLE_MARK);
+    block[6..8].copy_from_slice(&0xFFFFu16.to_le_bytes());
+    Ok((index.clips[0].facts(), block))
+}
+
 fn f32_at(b: &[u8], at: usize) -> f32 {
     f32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]])
 }
@@ -556,6 +574,43 @@ pub struct ClipEntry {
     pub start_position: [f32; 3],
 }
 
+impl ClipEntry {
+    /// The entry's 48 bytes, without its name.
+    pub fn facts(&self) -> Vec<u8> {
+        let mut w = Writer::new();
+        w.u32(self.flags);
+        w.u16(self.fps);
+        w.u16(self.controllers);
+        w.u32(self.version);
+        w.u32(self.reserved);
+        w.u32(self.end_frame);
+        for v in self.start_rotation {
+            w.f32(v);
+        }
+        w.vec3(self.start_position);
+        w.out
+    }
+
+    /// An entry from its 48 bytes, named `name`.
+    pub fn from_facts(b: &[u8], name: &str) -> Result<Self> {
+        if b.len() < 48 {
+            return Err(Error::new(0, "a clip's facts are 48 bytes"));
+        }
+        let mut r = Reader::new(b);
+        Ok(Self {
+            name: name.to_string(),
+            flags: r.u32()?,
+            fps: r.u16()?,
+            controllers: r.u16()?,
+            version: r.u32()?,
+            reserved: r.u32()?,
+            end_frame: r.u32()?,
+            start_rotation: [r.f32()?, r.f32()?, r.f32()?, r.f32()?],
+            start_position: r.vec3()?,
+        })
+    }
+}
+
 /// The clip index chunk: a count, a zero word, the entries, then the names, each ended by
 /// a zero byte, and zero bytes to a multiple of 8.
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -666,6 +721,20 @@ mod tests {
         // Frame 300 needs two-byte key times.
         assert_eq!(back.clips[0].controllers[2].position.unwrap().format, 0xC041);
         assert_eq!(back.clips[0].controllers[0].rotation.unwrap().format, 0x8240);
+    }
+
+    #[test]
+    fn a_clip_written_on_its_own_reads_back() {
+        let motion = Motion { name: "walk".into(), fps: 30.0, bones: keys() };
+        let (facts, block) = single(&motion).unwrap();
+        assert_eq!(facts.len(), 48);
+        assert_eq!((&block[..4], &block[6..8]), (&b"#caf"[..], &[0xFF, 0xFF][..]));
+        let back = ClipData::parse_single(&block).unwrap().keys(0).unwrap();
+        let (whole, _) = database(std::slice::from_ref(&motion), "x").unwrap();
+        assert_eq!(back, whole.keys(0).unwrap());
+        let entry = ClipEntry::from_facts(&facts, "animations/x/walk.caf").unwrap();
+        assert_eq!((entry.end_frame, entry.fps, entry.controllers), (300, 30, 3));
+        assert_eq!(entry.facts(), facts);
     }
 
     #[test]

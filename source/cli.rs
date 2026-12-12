@@ -66,6 +66,28 @@ Usage:
                                under materials/layers). Each textured material then becomes
                                a layered material built from those layers, in place of a
                                plain one with its own colour texture.
+  --materials <a.mtl;b.mtl>    With convert: source material files. Each material is taken,
+                               by name, from the first source that has it, with its textures
+                               and settings, in the mesh's order. Names no source has are
+                               written as made from the model, with a warning.
+  --body <body.skin>           With convert of a skinned model: put a body under it, such as
+                               under armour made without one. The body must hang only on
+                               bones the model's skeleton has (reshape puts one made for
+                               another skeleton on it); its material file gives its
+                               sub-materials. Convert of a skinned model warns of bones seen
+                               from outside through gaps.
+  3dtocgf rig <posed model> <plan.txt> <out.glb>
+                               Put a posed static mesh (.glb or .obj; a statue baked from
+                               skinned meshes) on a skeleton. Plan lines: skeleton
+                               <file.chr>, and match <material> with <mesh.skin> [<its
+                               material>] for each part made from a skinned mesh, matched
+                               by texture coordinates. The matches give the pose; every
+                               vertex is weighted and carried back to rest. Writes a skinned
+                               .glb for convert.
+  3dtocgf see-through <mesh.skin>...
+                               List the bones of skinned meshes worn together (on one
+                               skeleton) that can be seen from outside through gaps, square
+                               to the bone: the share of directions and which way.
   3dtocgf reshape <mesh skeleton.chr> <animated skeleton.chr> <mapping.txt> <out folder> <name> <mesh.skin>...
                                Put skinned meshes made for one skeleton onto a copy of
                                another, reshaped to fit them: the copy keeps the animated
@@ -110,12 +132,46 @@ Usage:
                                image with a record for every clip under <out folder>.
   3dtocgf author <mesh.skin> <script.txt> <out.dba> --made-for <skeleton.chr>
         --own-clips <folder> [--played-on <skeleton.chr>] [--other-meshes <folder>]
+        [--standalone <data folder>] [--attached <skeleton.chr>]
                                Make clips from a script of key poses: where the hips,
                                hands and feet are on which frames, how the spine and head
                                bend, which way a held shaft points. Poses can start from
                                frames of the skeleton's own clips. Muscle bones follow by
                                the rules of --own-clips. The script's words are in the
-                               README.
+                               README. With --standalone, each clip is written as a
+                               single-clip file (.caf) at its path under the data folder,
+                               in place of the database, for loose files. --attached
+                               adds a joined skeleton's bones (a head's, for the jaw).
+  3dtocgf look <mesh.skin> <animation> <out folder> [--clip <name>] [--frames 0,10,20]
+        [--own-clips <folder>] [--played-on <skeleton.chr>]
+                               Look at a clip on a mesh without the game: for chosen
+                               frames (five spread over the clip by default), where the
+                               hips, head, hands and feet are and how low and high the
+                               mesh goes, and a picture of each (front and side, with the
+                               ground); then each limb's joints, reach and warnings.
+  3dtocgf check-skeleton <skeleton.chr> <out.chr> <mesh.skin>... [--own-clips <folder>]
+                               List the bones the skeleton file rests otherwise than the
+                               meshes are bound to them, which bend the meshes under clips
+                               that do not key those bones, and write a copy of the
+                               skeleton file with them resting where the meshes are bound.
+  3dtocgf material-from <mesh> <out.mtl> <source.mtl>...
+                               Write a material file for a mesh (.skin or .cgf) from
+                               source material files: each sub-material of the mesh's own
+                               material file, in its order, taken by name from the first
+                               source that has it, with its textures and settings.
+  3dtocgf helpers <model.cgf> [<list.txt> <out.cgf>]
+                               List a static mesh's helper nodes (grip points and the
+                               like), or add, replace and remove them as the list says:
+                               <name> <x> <y> <z> [<forward> <right> <left turn>],
+                               <name> from <other.cgf> [<its name>], or -<name>.
+  3dtocgf parts <mesh.skin>     List a skinned mesh's parts: each sub-material and the
+                               largest connected pieces, with the bones they hang on.
+  3dtocgf parts <mesh.skin> <plan.txt> <out.skin>
+                               Prune parts, add parts of other skinned meshes, or swap
+                               one for the other, as the plan says (words in the README).
+                               An added part keeps its skinning and is carried onto this
+                               mesh's skeleton by its bones; missing bones and
+                               sub-materials are added.
   3dtocgf animation-folder <skeleton.chrparams> <out.chrparams> <from> <to>
                                Write a copy of a skeleton parameters file whose animation
                                paths that start with <from> start with <to> instead.
@@ -145,7 +201,15 @@ Usage:
                                with its material (after =, or the .mtl of its name beside
                                it). With --source (the game's archive or a data folder),
                                every file named must exist there or under <out folder>, and
-                               the definition's own name must be new.
+                               the definition's own name must be new. With --pendulum
+                               <prefix>[;<prefix>], each bone of the skeleton (read under
+                               <out folder>) whose name begins so swings as a pendulum,
+                               set by its place along its chain. With --proxies
+                               <bone>[;<bone>], a collision proxy on each bone, fitted to
+                               the flesh of the meshes (under <out folder>) that hangs on
+                               it; the pendulums collide with them, and a check names
+                               strand bones that start inside a proxy (never pushed out of
+                               it) and flesh within a strand's reach no proxy covers.
   3dtocgf collisions <data folder> <archive.p4k>
                                List the files of a data folder whose names the archive
                                already holds; a mounted pack would leave those unused.
@@ -201,6 +265,8 @@ fn convert(input: &str, out: &str, skeleton: Option<&str>, bones: Option<&str>, 
         texture_folder: named.texture_folder.clone(),
         height,
         layers: named.layers.clone().map(Into::into),
+        materials: named.materials.as_deref().map(crate::tools::paths).unwrap_or_default(),
+        body: named.body.clone().map(Into::into),
     };
     match report::convert(Path::new(input), Path::new(out), &options) {
         Ok(c) => {
@@ -227,6 +293,10 @@ struct Named {
     texture_folder: Option<String>,
     height: Option<String>,
     layers: Option<String>,
+    materials: Option<String>,
+    body: Option<String>,
+    pendulum: Option<String>,
+    proxies: Option<String>,
     scale: Option<String>,
     made_for: Option<String>,
     played_on: Option<String>,
@@ -243,6 +313,10 @@ struct Named {
     limit: Option<String>,
     source: Option<String>,
     key_from: Option<String>,
+    standalone: Option<String>,
+    attached: Option<String>,
+    clip: Option<String>,
+    frames: Option<String>,
 }
 
 fn export_glb(file: &str, out: &str, animation: Option<&Path>, collection: Option<&str>) -> ExitCode {
@@ -265,7 +339,7 @@ fn export_glb(file: &str, out: &str, animation: Option<&Path>, collection: Optio
 pub fn run(mut args: Vec<String>) -> ExitCode {
     // These choices may sit anywhere after the command.
     let mut named = Named::default();
-    for (flag, slot) in [("--collection", &mut named.collection), ("--texture-folder", &mut named.texture_folder), ("--height", &mut named.height), ("--layers", &mut named.layers), ("--scale", &mut named.scale), ("--made-for", &mut named.made_for), ("--played-on", &mut named.played_on), ("--other-meshes", &mut named.other_meshes), ("--own-clips", &mut named.own_clips), ("--rename", &mut named.rename), ("--archive", &mut named.archive), ("--against", &mut named.against), ("--prefix", &mut named.prefix), ("--params", &mut named.params), ("--character", &mut named.character), ("--character-name", &mut named.character_name), ("--filter", &mut named.filter), ("--limit", &mut named.limit), ("--source", &mut named.source), ("--key-from", &mut named.key_from)] {
+    for (flag, slot) in [("--collection", &mut named.collection), ("--texture-folder", &mut named.texture_folder), ("--height", &mut named.height), ("--layers", &mut named.layers), ("--materials", &mut named.materials), ("--body", &mut named.body), ("--pendulum", &mut named.pendulum), ("--proxies", &mut named.proxies), ("--scale", &mut named.scale), ("--made-for", &mut named.made_for), ("--played-on", &mut named.played_on), ("--other-meshes", &mut named.other_meshes), ("--own-clips", &mut named.own_clips), ("--rename", &mut named.rename), ("--archive", &mut named.archive), ("--against", &mut named.against), ("--prefix", &mut named.prefix), ("--params", &mut named.params), ("--character", &mut named.character), ("--character-name", &mut named.character_name), ("--filter", &mut named.filter), ("--limit", &mut named.limit), ("--source", &mut named.source), ("--key-from", &mut named.key_from), ("--standalone", &mut named.standalone), ("--attached", &mut named.attached), ("--clip", &mut named.clip), ("--frames", &mut named.frames)] {
         if let Some(at) = args.iter().position(|a| a == flag) {
             if at + 1 >= args.len() {
                 eprintln!("{USAGE}");
@@ -358,11 +432,29 @@ pub fn run(mut args: Vec<String>) -> ExitCode {
             let folders: Vec<std::path::PathBuf> = data.iter().map(std::path::PathBuf::from).collect();
             finish(tools::animation_image(Path::new(original), Path::new(out), &folders))
         }
+        ["look", skin, animation, out] => finish(tools::look(Path::new(skin), Path::new(animation), Path::new(out), named.clip.as_deref(), named.frames.as_deref(), named.own_clips.as_deref().map(Path::new), named.played_on.as_deref().map(Path::new))),
+        ["check-skeleton", skeleton, out, skins @ ..] if !skins.is_empty() => {
+            let skins: Vec<std::path::PathBuf> = skins.iter().map(std::path::PathBuf::from).collect();
+            finish(tools::check_skeleton(Path::new(skeleton), Path::new(out), &skins, named.own_clips.as_deref().map(Path::new)))
+        }
+        ["material-from", mesh, out, sources @ ..] if !sources.is_empty() => {
+            let sources: Vec<std::path::PathBuf> = sources.iter().map(std::path::PathBuf::from).collect();
+            finish(tools::material_from(Path::new(mesh), Path::new(out), &sources))
+        }
+        ["see-through", skins @ ..] if !skins.is_empty() => {
+            let skins: Vec<std::path::PathBuf> = skins.iter().map(std::path::PathBuf::from).collect();
+            finish(tools::see_through(&skins))
+        }
+        ["rig", model, plan, out] => finish(tools::rig(Path::new(model), Path::new(plan), Path::new(out))),
+        ["helpers", model] => finish(tools::helpers(Path::new(model), None, None)),
+        ["helpers", model, list, out] => finish(tools::helpers(Path::new(model), Some(Path::new(list)), Some(Path::new(out)))),
+        ["parts", skin] => finish(tools::parts_list(Path::new(skin))),
+        ["parts", skin, plan, out] => finish(tools::parts(Path::new(skin), Path::new(plan), Path::new(out))),
         ["author", skin, script, out] => {
             let (Some(made_for), Some(own_clips)) = (named.made_for.as_deref(), named.own_clips.as_deref()) else {
                 return usage_error("author needs --made-for <skeleton.chr> and --own-clips <folder>");
             };
-            finish(tools::author(Path::new(skin), Path::new(script), Path::new(out), Path::new(made_for), Path::new(own_clips), named.played_on.as_deref().map(Path::new), named.other_meshes.as_deref().map(Path::new)))
+            finish(tools::author(Path::new(skin), Path::new(script), Path::new(out), Path::new(made_for), Path::new(own_clips), named.played_on.as_deref().map(Path::new), named.other_meshes.as_deref().map(Path::new), named.standalone.as_deref().map(Path::new), named.attached.as_deref().map(Path::new)))
         }
         ["fit-clips", skin, animation, out] => {
             let scale = match named.scale.as_deref().map(|s| tools::factor(s, "--scale")).transpose() {
@@ -391,7 +483,9 @@ pub fn run(mut args: Vec<String>) -> ExitCode {
         })),
         ["character-definition", out, path, skeleton, skins @ ..] if !skins.is_empty() => {
             let skins: Vec<String> = skins.iter().map(|s| s.to_string()).collect();
-            finish(crate::pack::character_definition(&crate::pack::CharacterDefinition { out: Path::new(out), path, skeleton, skins: &skins, source: named.source.as_deref().map(Path::new) }))
+            let proxies: Vec<String> = named.proxies.as_deref().map(|p| p.split([';', ',']).map(str::trim).filter(|s| !s.is_empty()).map(String::from).collect()).unwrap_or_default();
+            let pendulums: Vec<String> = named.pendulum.as_deref().map(|p| p.split([';', ',']).map(str::trim).filter(|s| !s.is_empty()).map(String::from).collect()).unwrap_or_default();
+            finish(crate::pack::character_definition(&crate::pack::CharacterDefinition { out: Path::new(out), path, skeleton, skins: &skins, source: named.source.as_deref().map(Path::new), pendulums: &pendulums, proxies: &proxies }))
         }
         ["collisions", folder, against] => finish(crate::pack::collisions(Path::new(folder), Path::new(against))),
         ["pak", "build", folder, out] => finish(crate::pack::build(Path::new(folder), Path::new(out), named.prefix.as_deref(), named.against.as_deref().map(Path::new), skip_held)),

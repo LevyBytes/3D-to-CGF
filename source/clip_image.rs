@@ -150,6 +150,26 @@ pub fn database_records(database: &[u8], path: &str) -> Result<Vec<Record>, Stri
         .collect())
 }
 
+/// The record of a single-clip file (`.caf`): `path` is where it sits under the data folder,
+/// which is the clip's own path, and its database CRC is 0, as shipped single-clip files
+/// have it.
+pub fn clip_record(file: &[u8], path: &str) -> Result<Record, String> {
+    let container = Container::parse(file).map_err(|e| format!("{path}: {e}"))?;
+    let facts = container.find(chunk::SINGLE_CLIP_INFO).ok_or_else(|| format!("{path}: no clip facts chunk"))?;
+    let c = crate::anim::ClipEntry::from_facts(&facts.data, path).map_err(|e| format!("{path}: {e}"))?;
+    Ok(Record {
+        flags: c.flags,
+        path: path.replace('\\', "/").to_ascii_lowercase(),
+        database: 0,
+        fps: c.fps,
+        controllers: c.controllers,
+        reserved: c.reserved,
+        end: c.end_frame as f32,
+        start_rotation: c.start_rotation,
+        start_position: c.start_position,
+    })
+}
+
 /// What `add` did.
 #[derive(Debug, Default, PartialEq)]
 pub struct Added {
@@ -226,7 +246,7 @@ fn databases(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) -> Result
     for p in entries {
         if p.is_dir() {
             databases(&p, out)?;
-        } else if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("dba")) {
+        } else if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("dba") || e.eq_ignore_ascii_case("caf")) {
             out.push(p);
         }
     }
@@ -242,7 +262,8 @@ pub struct Built {
 }
 
 /// Write to `out` the original image (an image file, or the one inside a packed archive)
-/// with a record added for every clip of every animation database under each data folder.
+/// with a record added for every clip of every animation database and every single-clip file
+/// under each data folder (a path the image already has is left as it is).
 pub fn build(original: &std::path::Path, out: &std::path::Path, data: &[std::path::PathBuf]) -> Result<Built, String> {
     let image = if original.extension().is_some_and(|e| e.eq_ignore_ascii_case("p4k")) {
         crate::archive::read(original, ARCHIVE_PATH)?
@@ -261,7 +282,8 @@ pub fn build(original: &std::path::Path, out: &std::path::Path, data: &[std::pat
                 _ => rel,
             };
             let bytes = std::fs::read(&file).map_err(|e| format!("{}: {e}", file.display()))?;
-            let records = database_records(&bytes, &rel)?;
+            let is_clip = file.extension().is_some_and(|e| e.eq_ignore_ascii_case("caf"));
+            let records = if is_clip { vec![clip_record(&bytes, &rel)?] } else { database_records(&bytes, &rel)? };
             built.databases.push((rel, records.len()));
             new.extend(records);
         }
@@ -339,5 +361,14 @@ mod tests {
         let paths: Vec<String> = records(&new).unwrap().into_iter().map(|r| r.path).collect();
         assert_eq!(paths, ["animations/a.caf", "animations/b.caf", "animations/c.caf"]);
         assert!(add(&old[..40], &[]).is_err());
+    }
+
+    #[test]
+    fn a_single_clip_file_gets_a_record_with_no_database() {
+        let keys = vec![crate::anim::BoneKeys { bone: 7, rotations: vec![(0, [0.0, 0.0, 0.0, 1.0]), (12, [0.0, 0.0, 0.0, 1.0])], positions: Vec::new() }];
+        let motion = crate::anim::Motion { name: "wave".into(), fps: 30.0, bones: keys };
+        let file = crate::build::clip_file(&motion).unwrap();
+        let r = clip_record(&file, "Animations\\Characters\\X\\Wave.caf").unwrap();
+        assert_eq!((r.path.as_str(), r.database, r.end, r.fps, r.controllers), ("animations/characters/x/wave.caf", 0, 12.0, 30, 1));
     }
 }

@@ -406,6 +406,9 @@ const MODIFIER_ARMATURE: i32 = 8;
 /// Attribute layer kinds.
 const LAYER_WEIGHTS: i32 = 2;
 const LAYER_FLOAT2: i32 = 49;
+/// Colour attributes: four bytes, sRGB as painted, or four linear floats.
+const LAYER_BYTE_COLOUR: i32 = 17;
+const LAYER_FLOAT_COLOUR: i32 = 47;
 /// The arrays of structs that meshes used before each part became a named layer.
 const LAYER_OLD_VERTICES: i32 = 0;
 const LAYER_OLD_UVS: i32 = 16;
@@ -506,6 +509,45 @@ impl Blend {
             });
         }
         Ok(out)
+    }
+
+    /// A mesh's vertex colours: the colour attribute it renders with (or, failing that, the
+    /// active one, or the first), as `Mesh::colors` holds them, and whether there is one per
+    /// face corner (true) or per vertex. `None` when the mesh has no colour attribute.
+    fn colours(&self, mesh: &[u8], vertex_layers: &[Layer], corner_layers: &[Layer], vertices: usize, corners: usize) -> io::Result<Option<(bool, Vec<[u8; 4]>)>> {
+        let named = |field: &str| -> io::Result<Option<String>> {
+            if !self.has("Mesh", field) {
+                return Ok(None);
+            }
+            Ok(self.block(self.pointer(mesh, "Mesh", field)?)?.map(|b| {
+                let end = b.iter().position(|c| *c == 0).unwrap_or(b.len());
+                String::from_utf8_lossy(&b[..end]).into_owned()
+            }))
+        };
+        let wanted = match named("default_color_attribute")? {
+            Some(name) => Some(name),
+            None => named("active_color_attribute")?,
+        };
+        let candidates: Vec<(bool, &Layer)> = corner_layers
+            .iter()
+            .map(|l| (true, l))
+            .chain(vertex_layers.iter().map(|l| (false, l)))
+            .filter(|(_, l)| (l.kind == LAYER_BYTE_COLOUR || l.kind == LAYER_FLOAT_COLOUR) && !l.name.starts_with('.'))
+            .collect();
+        let Some(&(on_corners, layer)) = candidates.iter().find(|(_, l)| Some(&l.name) == wanted.as_ref()).or(candidates.first()) else {
+            return Ok(None);
+        };
+        let count = if on_corners { corners } else { vertices };
+        let list = if layer.kind == LAYER_BYTE_COLOUR {
+            let data = self.block(layer.data)?.ok_or_else(|| bad("a mesh attribute's values are missing"))?;
+            if data.len() < count * 4 {
+                return Err(bad("a mesh attribute holds fewer values than the mesh needs"));
+            }
+            data[..count * 4].chunks_exact(4).map(|c| [c[0], c[1], c[2], c[3]]).collect()
+        } else {
+            self.floats_at(layer.data, 4, count)?.chunks_exact(4).map(|c| crate::mesh::colour_from_linear([c[0], c[1], c[2], c[3]])).collect()
+        };
+        Ok(Some((on_corners, list)))
     }
 
     /// An object's own matrix from its place, rotation and scale.
@@ -728,6 +770,7 @@ impl Blend {
         // Second pass: the geometry.
         let mut model = Model::default();
         let mut material_addresses: Vec<u64> = Vec::new();
+        let mut any_colour = false;
         let (mut unbound, mut loose, mut ignored_modifiers) = (0usize, 0usize, 0usize);
         for bound in &meshes {
             let world = place(self, bound.object, &mut worlds, &mut blocks, &mut armatures)?;
@@ -810,6 +853,8 @@ impl Blend {
                     None => None,
                 },
             };
+            let colours = self.colours(&mesh, &vertex_layers, &corner_layers, vertices, corners)?;
+            any_colour |= colours.is_some();
             let old_field = |name: &str| -> io::Result<Option<Vec<i32>>> {
                 match &old_faces {
                     Some((data, size)) if self.has("MPoly", name) => {
@@ -933,8 +978,8 @@ impl Blend {
                 if length > 1e-20 { n.map(|v| v / length) } else { [0.0, 0.0, 1.0] }
             };
 
-            // One output vertex per distinct (source vertex, UV, normal) among the corners.
-            let mut made: HashMap<(u32, [u32; 2], [u32; 3]), u32> = HashMap::new();
+            // One output vertex per distinct (source vertex, UV, normal, colour) among the corners.
+            let mut made: HashMap<(u32, [u32; 2], [u32; 3], [u8; 4]), u32> = HashMap::new();
             for f in 0..faces {
                 let (first, end) = (offsets[f] as usize, offsets[f + 1] as usize);
                 if end < first + 3 || end > corners {
@@ -951,11 +996,16 @@ impl Blend {
                     // UVs are stored from the bottom; the files want them from the top.
                     let uv = uvs.as_ref().map_or([0.0, 0.0], |u| [u[c * 2], 1.0 - u[c * 2 + 1]]);
                     let n = unit(if flat { face_normals[f] } else { smooth[v as usize] });
-                    let key = (v, uv.map(f32::to_bits), n.map(f32::to_bits));
+                    let colour = match &colours {
+                        Some((on_corners, list)) => list[if *on_corners { c } else { v as usize }],
+                        None => [255; 4],
+                    };
+                    let key = (v, uv.map(f32::to_bits), n.map(f32::to_bits), colour);
                     let index = *made.entry(key).or_insert_with(|| {
                         model.mesh.positions.push(at(v));
                         model.mesh.normals.push(n);
                         model.mesh.uvs.push(uv);
+                        model.mesh.colors.push(colour);
                         if skinned {
                             model.mesh.joints.push(weights[v as usize].0);
                             model.mesh.weights.push(weights[v as usize].1);
@@ -982,6 +1032,10 @@ impl Blend {
         }
         if model.mesh.uvs.iter().all(|uv| *uv == [0.0, 1.0]) {
             model.mesh.uvs.clear();
+        }
+        // Meshes without colours are white beside those with them.
+        if !any_colour {
+            model.mesh.colors.clear();
         }
         model.skeleton = skeleton;
         if unbound > 0 {

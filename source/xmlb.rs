@@ -298,6 +298,109 @@ pub fn to_text(root: &Element) -> String {
     out
 }
 
+/// A tree from binary XML, or from XML text (as a material file written by hand or by a
+/// script may be).
+pub fn parse_any(data: &[u8]) -> Result<Element> {
+    if is_xmlb(data) { parse(data) } else { parse_text(std::str::from_utf8(data).map_err(|_| Error::new(0, "neither binary XML nor UTF-8 text"))?) }
+}
+
+/// A tree from XML text: elements, attributes, text, comments, a declaration and the five
+/// named entities, which is what material files and character definitions use.
+pub fn parse_text(text: &str) -> Result<Element> {
+    fn unescape(s: &str) -> String {
+        s.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&apos;", "'").replace("&amp;", "&")
+    }
+    let text = text.trim_start_matches('\u{feff}');
+    let b = text.as_bytes();
+    let mut at = 0;
+    let mut stack: Vec<Element> = Vec::new();
+    let mut root: Option<Element> = None;
+    let bad = |at: usize, m: &str| Error::new(at, m.to_string());
+    while at < b.len() {
+        if b[at] != b'<' {
+            let end = text[at..].find('<').map_or(b.len(), |n| at + n);
+            let content = text[at..end].trim();
+            if !content.is_empty() {
+                let top = stack.last_mut().ok_or_else(|| bad(at, "text outside the root element"))?;
+                top.content.push_str(&unescape(content));
+            }
+            at = end;
+            continue;
+        }
+        if text[at..].starts_with("<!--") {
+            at = text[at..].find("-->").map(|n| at + n + 3).ok_or_else(|| bad(at, "a comment is not closed"))?;
+            continue;
+        }
+        if text[at..].starts_with("<?") || text[at..].starts_with("<!") {
+            at = text[at..].find('>').map(|n| at + n + 1).ok_or_else(|| bad(at, "a declaration is not closed"))?;
+            continue;
+        }
+        if text[at..].starts_with("</") {
+            let end = text[at..].find('>').map(|n| at + n).ok_or_else(|| bad(at, "a closing tag is not closed"))?;
+            let tag = text[at + 2..end].trim();
+            let done = stack.pop().ok_or_else(|| bad(at, "a closing tag with nothing open"))?;
+            if done.tag != tag {
+                return Err(bad(at, &format!("</{tag}> closes <{}>", done.tag)));
+            }
+            match stack.last_mut() {
+                Some(parent) => parent.children.push(done),
+                None => root = Some(done),
+            }
+            at = end + 1;
+            continue;
+        }
+        // An opening tag: its name, its attributes, and whether it closes itself.
+        let mut p = at + 1;
+        let name_end = text[p..].find(|c: char| c.is_whitespace() || c == '>' || c == '/').map_or(b.len(), |n| p + n);
+        let mut element = Element { tag: text[p..name_end].to_string(), ..Element::default() };
+        p = name_end;
+        let closed = loop {
+            while p < b.len() && (b[p] as char).is_whitespace() {
+                p += 1;
+            }
+            match b.get(p) {
+                None => return Err(bad(at, "a tag is not closed")),
+                Some(b'>') => {
+                    p += 1;
+                    break false;
+                }
+                Some(b'/') if b.get(p + 1) == Some(&b'>') => {
+                    p += 2;
+                    break true;
+                }
+                _ => {
+                    let eq = text[p..].find('=').map(|n| p + n).ok_or_else(|| bad(p, "an attribute has no value"))?;
+                    let key = text[p..eq].trim().to_string();
+                    let mut q = eq + 1;
+                    while q < b.len() && (b[q] as char).is_whitespace() {
+                        q += 1;
+                    }
+                    let quote = *b.get(q).ok_or_else(|| bad(q, "an attribute has no value"))?;
+                    if quote != b'"' && quote != b'\'' {
+                        return Err(bad(q, "an attribute value is not quoted"));
+                    }
+                    let close = text[q + 1..].find(quote as char).map(|n| q + 1 + n).ok_or_else(|| bad(q, "an attribute value is not closed"))?;
+                    element.attributes.push((key, unescape(&text[q + 1..close])));
+                    p = close + 1;
+                }
+            }
+        };
+        if closed {
+            match stack.last_mut() {
+                Some(parent) => parent.children.push(element),
+                None => root = Some(element),
+            }
+        } else {
+            stack.push(element);
+        }
+        at = p;
+    }
+    if let Some(open) = stack.last() {
+        return Err(bad(b.len(), &format!("<{}> is not closed", open.tag)));
+    }
+    root.ok_or_else(|| bad(0, "no element"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -360,5 +463,18 @@ mod tests {
         let mut tree = sample();
         tree.attributes[0].1 = "a<b".to_string();
         assert!(to_text(&tree).contains("Name=\"a&lt;b\""));
+    }
+
+    #[test]
+    fn xml_text_reads_as_the_same_tree() {
+        let mut tree = sample();
+        tree.attributes[0].1 = "a<b & 'c'".to_string();
+        let text = format!("\u{feff}<?xml version=\"1.0\"?>\n<!-- made by hand -->\n{}", to_text(&tree));
+        assert_eq!(parse_text(&text).unwrap(), tree);
+        assert_eq!(parse_any(text.as_bytes()).unwrap(), tree);
+        assert_eq!(parse_any(&write(&tree)).unwrap(), tree);
+        assert_eq!(parse_text("<a x='1'><b>hi</b></a>").unwrap().children[0].content, "hi");
+        assert!(parse_text("<a><b></a>").is_err());
+        assert!(parse_text("<a>").is_err());
     }
 }

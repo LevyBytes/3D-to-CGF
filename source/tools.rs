@@ -58,6 +58,9 @@ pub fn fit_clips(skin: &Path, animation: &Path, out: &Path, o: &FitOptions) -> R
     for line in &fit.replayed {
         let _ = writeln!(text, "own clip replayed: {line}");
     }
+    for line in &fit.arms {
+        let _ = writeln!(text, "arms: {line}");
+    }
     for file in &fit.files {
         let _ = writeln!(text, "wrote {}", file.display());
     }
@@ -65,11 +68,62 @@ pub fn fit_clips(skin: &Path, animation: &Path, out: &Path, o: &FitOptions) -> R
     Ok(text)
 }
 
-pub fn author(skin: &Path, script: &Path, out: &Path, made_for: &Path, own_clips: &Path, played_on: Option<&Path>, other_meshes: Option<&Path>) -> Result<String, String> {
-    let lines = report::author_clips(skin, script, out, made_for, played_on, other_meshes, own_clips).map_err(fail)?;
+pub fn author(skin: &Path, script: &Path, out: &Path, made_for: &Path, own_clips: &Path, played_on: Option<&Path>, other_meshes: Option<&Path>, standalone: Option<&Path>, attached: Option<&Path>) -> Result<String, String> {
+    let lines = report::author_clips(skin, script, out, made_for, played_on, other_meshes, own_clips, standalone, attached).map_err(fail)?;
     let mut text = lines.join("\n");
-    let _ = writeln!(text, "\nwrote {}, and each key pose as a clip beside it", out.display());
+    match standalone {
+        Some(root) => {
+            let stem = out.file_stem().and_then(|s| s.to_str()).unwrap_or("clips").to_ascii_lowercase();
+            let _ = writeln!(text, "\nwrote each clip as a single-clip file at its path under {}, and each key pose as a clip in {}", root.display(), out.with_file_name(format!("{stem}_keys.dba")).display());
+            let _ = write!(text, "the engine plays them once Animations/Animations.img has a record for each: run animation-image over {}", root.display());
+        }
+        None => {
+            let _ = writeln!(text, "\nwrote {}, and each key pose as a clip beside it", out.display());
+        }
+    }
     Ok(text)
+}
+
+/// Measurements and pictures of chosen frames of a clip on a skinned mesh (see report::look).
+pub fn look(skin: &Path, animation: &Path, out: &Path, clip: Option<&str>, frames: Option<&str>, own_clips: Option<&Path>, played_on: Option<&Path>) -> Result<String, String> {
+    Ok(report::look(skin, animation, out, clip, frames, own_clips, played_on).map_err(fail)?.join("\n") + "\n")
+}
+
+/// A skeleton file checked against the meshes bound to it, with a corrected copy (see
+/// report::check_skeleton).
+pub fn check_skeleton(skeleton: &Path, out: &Path, skins: &[PathBuf], own_clips: Option<&Path>) -> Result<String, String> {
+    Ok(report::check_skeleton(skeleton, out, skins, own_clips).map_err(fail)?.join("\n") + "\n")
+}
+
+/// A static mesh's helper nodes listed, or changed as a list says (see report::helpers).
+pub fn helpers(model: &Path, list: Option<&Path>, out: Option<&Path>) -> Result<String, String> {
+    Ok(report::helpers(model, list, out).map_err(fail)?.join("\n") + "\n")
+}
+
+/// Bones of skinned meshes worn together seen from outside through gaps (see
+/// report::see_through).
+pub fn see_through(skins: &[PathBuf]) -> Result<String, String> {
+    Ok(report::see_through(skins).map_err(fail)?.join("\n") + "\n")
+}
+
+/// A posed static mesh put on a skeleton (see report::rig).
+pub fn rig(input: &Path, plan: &Path, out: &Path) -> Result<String, String> {
+    Ok(report::rig_statue(input, plan, out).map_err(fail)?.join("\n") + "\n")
+}
+
+/// A mesh's material file made from source material files (see report::material_from).
+pub fn material_from(mesh: &Path, out: &Path, sources: &[PathBuf]) -> Result<String, String> {
+    Ok(report::material_from(mesh, out, sources).map_err(fail)?.join("\n") + "\n")
+}
+
+/// The parts of a skinned mesh, one line each (see report::list_parts).
+pub fn parts_list(skin: &Path) -> Result<String, String> {
+    Ok(report::list_parts(skin).map_err(fail)?.join("\n") + "\n")
+}
+
+/// Prune, add or swap parts of a skinned mesh as a plan says (see report::edit_parts).
+pub fn parts(skin: &Path, plan: &Path, out: &Path) -> Result<String, String> {
+    Ok(report::edit_parts(skin, plan, out).map_err(fail)?.join("\n") + "\n")
 }
 
 pub fn package(options: &report::PackageOptions) -> Result<String, String> {
@@ -133,7 +187,11 @@ pub fn animation_image(original: &Path, out: &Path, data: &[PathBuf]) -> Result<
     let built = crate::clip_image::build(original, out, data)?;
     let mut text = String::new();
     for (path, clips) in &built.databases {
-        let _ = writeln!(text, "database {path}: {clips} clips");
+        if path.to_ascii_lowercase().ends_with(".caf") {
+            let _ = writeln!(text, "single-clip file {path}");
+        } else {
+            let _ = writeln!(text, "database {path}: {clips} clips");
+        }
     }
     for path in &built.added.already {
         let _ = writeln!(text, "already in the image, left as it was: {path}");

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""The release steps .github/workflows/release.yml runs, kept here so they can be run and checked on
-a developer's machine.
+"""The steps of a release. The maintainer runs them on their own machine to package a release they
+built; .github/workflows/release.yml runs the same steps on GitHub.
 
 Usage:
     python scripts/release.py tag                 print the release's tag, v<the version in Cargo.toml>
@@ -65,16 +65,38 @@ def package(exe: Path, out: Path) -> None:
 
 
 def notes(v: str) -> str:
+    """The notes of a release, which holds the Windows program and the Linux AppImage."""
+    appimage = f"3dtocgf_{v}_amd64.AppImage"
     return (
-        f"3D to CGF {v} for Windows.\n\n"
-        "- **Windows** (64 bit): download `3dtocgf.exe`, put it in a folder of its own and run it. Nothing is installed "
-        "and it needs nothing beside it; its licences are built in (`3dtocgf notices`). The window draws with the "
-        "WebView2 runtime that Windows 11 and up-to-date Windows 10 include. This release is not code signed, so "
-        "Windows SmartScreen may warn the first time it runs: choose More info, then Run anyway.\n\n"
-        "With no arguments it opens the window; `3dtocgf mcp` serves its commands to an AI assistant as Model Context "
-        "Protocol tools; `3dtocgf help` lists every command.\n\n"
-        f"To check the download, compare its SHA-256 with `SHA256SUMS.txt`. It was built by this repository's release "
-        f"workflow from the commit the tag `v{v}` marks (https://github.com/{REPOSITORY}).\n"
+        f"3D to CGF {v} for Windows and Linux.\n\n"
+        "3D to CGF converts Wavefront OBJ, binary glTF and `.blend` models into `#ivo` containers: `.cgf` and `.cgfm` "
+        "static meshes or `.skin` and `.skinm` skinned meshes, with their material file, textures and animation. It "
+        "reads and checks such files, exports them to glTF, and shows a source and its result side by side in a "
+        "window. A `.blend` file is read directly, so Blender does not need to be installed.\n\n"
+        "## Downloads\n\n"
+        "- **Windows** (64 bit): `3dtocgf.exe`. Put it in a folder of its own and run it. Nothing is installed and it "
+        "needs nothing beside it. The window draws with the WebView2 runtime that Windows 11 and up-to-date Windows 10 "
+        "include. This release is not code signed, so Windows SmartScreen may warn the first time it runs: choose More "
+        "info, then Run anyway.\n"
+        f"- **Linux** (64 bit, x86): `{appimage}`. Make it executable (`chmod +x {appimage}`) and run it. It mounts "
+        "itself with FUSE: if it says it cannot, install your system's FUSE package (`fuse3` on Ubuntu), or start it "
+        "with `--appimage-extract-and-run`. It was built on Ubuntu 22.04 and carries the libraries it needs beyond the "
+        "system's usual graphics, X, Wayland and C libraries.\n\n"
+        "## Use\n\n"
+        "With no arguments it opens the window. `3dtocgf mcp` serves its commands to an AI assistant as Model Context "
+        "Protocol tools, and `3dtocgf mcp --window` also opens the window, for the assistant to work while you watch. "
+        f"`3dtocgf help` lists every command, and the [README](https://github.com/{REPOSITORY}#readme) describes them. "
+        "This is early work: whether a program that loads these formats accepts the converted files is not "
+        "verified.\n\n"
+        "## Checking a download\n\n"
+        f"This is an immutable release: its files and its tag `v{v}` cannot be changed. The maintainer built both "
+        "files from the commit the tag marks. GitHub shows each file's SHA-256 beside it and keeps a signed "
+        f"attestation of them, which the GitHub CLI checks a downloaded file against: "
+        f"`gh release verify-asset v{v} <file> -R {REPOSITORY}`.\n\n"
+        "## Licence\n\n"
+        "Apache-2.0. The licences are built into the program: `3dtocgf notices` prints NOTICE, LICENSE and the notices "
+        "of the Rust and JavaScript packages it is built from. The AppImage also carries the copyright files of the "
+        "libraries it bundles, under `usr/share/doc` (`--appimage-extract` unpacks them).\n"
     )
 
 

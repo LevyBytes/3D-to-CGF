@@ -16,11 +16,20 @@ files, exports them to glTF, and shows source and result side by side in a windo
 
 ## Download
 
-Download `3dtocgf.exe` for Windows (64 bit) from the
-[latest release](https://github.com/LevyBytes/3D-to-CGF/releases/latest). Put it in a folder of
-its own and run it: nothing is installed, and its licences are built in (`3dtocgf notices`).
-Each release is built by this repository's release workflow from the commit its tag marks, with
-the SHA-256 of the program in `SHA256SUMS.txt`. On Linux, build the AppImage as below.
+The [latest release](https://github.com/LevyBytes/3D-to-CGF/releases/latest) has the program
+for Windows and Linux. Nothing is installed, and its licences are built in (`3dtocgf notices`).
+
+- **Windows** (64 bit): `3dtocgf.exe`. Put it in a folder of its own and run it.
+- **Linux** (64 bit, x86): the `.AppImage` file. Make it executable (`chmod +x`) and run it.
+  It mounts itself with FUSE: if it says it cannot, install your system's FUSE package
+  (`fuse3` on Ubuntu), or start it with `--appimage-extract-and-run`. It was built on
+  Ubuntu 22.04 and carries the libraries it needs beyond the system's usual graphics, X,
+  Wayland and C libraries, with their copyright files under `usr/share/doc` inside it.
+
+The maintainer builds each release from the commit its tag marks and publishes it as an
+immutable GitHub release: once published, its files and its tag cannot be changed. GitHub
+shows each file's SHA-256 beside it, and the GitHub CLI checks a downloaded file against the
+release: `gh release verify-asset <tag> <file> -R LevyBytes/3D-to-CGF`.
 
 ## Build
 
@@ -67,7 +76,13 @@ cargo tauri build --bundles appimage --features custom-protocol --config '{"buil
 
 Convert a model. A model with a skin becomes a `.skin` and `.skinm` pair, any other a `.cgf`
 and `.cgfm` pair. PNG pictures become split `.dds` textures, and glTF animations become a
-`.dba` database. Everything written is read back and compared with the source:
+`.dba` database. Vertex colours are carried into the mesh: glTF's `COLOR_0`, an OBJ
+colour after a position (`v x y z r g b`), and a `.blend` mesh's colour attribute (the one
+it renders with). They are stored sRGB-encoded, as painted; a model without them is written
+white. The alpha of every vertex is its part's sub-material number taken from 255 (254 for
+sub-material 1, 243 for 12), as stored meshes carry it: layered materials read it to tell
+their sub-materials apart, and draw all but the first flat black without it. A source's own
+alpha is replaced, with a warning. Everything written is read back and compared with the source:
 
 ```text
 3dtocgf convert path/to/model.glb path/to/output-folder
@@ -107,7 +122,7 @@ convert; its mesh objects are merged in their places, with the armature they are
 A material's pictures are worked out from its shader nodes: where the colour is mixed from
 masks, tints and tiled patterns, the nodes are run for every pixel and the result is written
 as one colour, one normal and one roughness picture. What is read from a `.blend` file
-today: meshes with their first UV map, smooth and flat faces, armatures in their rest pose,
+today: meshes with their first UV map and colour attribute, smooth and flat faces, armatures in their rest pose,
 vertex groups as bone weights, object and bone parenting, and materials built from picture,
 mix, math, vector math, colour ramp, mapping, clamp, gamma, invert, separate, combine,
 noise and bump nodes, in groups nested to any depth. A noise pattern is of the same kind
@@ -208,7 +223,7 @@ or thicker-soled boot on the same bones swings its heel or toe below the ground.
   foot. Left as they are: clips not on level ground (the skeleton's own feet go below it:
   slopes, steps down) and clips laid over others (names ending `_add` or `_additive`).
   With `--scale`, the places bones move to are multiplied by the factor, for a mesh on an
-  enlarged copy of the skeleton.
+  enlarged copy of the skeleton. The feet-lock bones are keyed again to follow the fitted feet.
 - `3dtocgf package <converted folder> <name> <out folder> <place> <skeleton.chrparams>
   [<animation folder> <its path in use>] [--scale <factor>]` lays converted files out
   under a root folder by the paths they are used by: the mesh, material and textures
@@ -257,8 +272,13 @@ carry the other skeleton's clips over to it instead:
   carried bone by bone: a shared bone is turned, from its own rest direction, by as much
   as the clip turns the other skeleton's bone from its rest direction. A bone the clips'
   skeleton lacks (an extra leg joint, extra toes) stays a fixed bend. A bone the clip moves
-  keeps its direction from its parent, at a distance scaled to this skeleton. Bones that
-  only hold numbers for the game (blend weights) keep their keys. Overlay clips (names
+  keeps its direction from its parent, at a distance scaled to this skeleton. The upper arm,
+  forearm, thigh and shin are then swung about their joints to point, in the body's frame
+  (up the chest to the neck and across the shoulders, or up from the hips and across
+  them), as the clip's figure points them, keeping their twist. A figure whose arms rest
+  hanging back then holds its arms in front of its trunk where the clip's figure does. For
+  each clip the output gives how far in front of the chest each hand is, as made and
+  fitted. Bones that only hold numbers for the game (blend weights) keep their keys. Overlay clips (names
   ending `_add` or `_additive`), whose keys are turns and moves under the parent, are
   restated under this skeleton's parents. Feet are then fitted as above.
 - `--played-on` names the skeleton file the clips play on, which can hold more bones than
@@ -282,7 +302,9 @@ carry the other skeleton's clips over to it instead:
   the skeleton changes: its file, its meshes and its own clips are used as they are.
 - `3dtocgf animation-image <original> <out.img> <data folder>...` writes a copy of the
   animation header image (`Animations/Animations.img`) with one record added for every
-  clip of every `.dba` under the data folders. The engine reads that image when it starts,
+  clip of every `.dba` under the data folders, and for every single-clip file (`.caf`) under
+  them, under its own path and with no database, as the game's own single-clip files have
+  it. The engine reads that image when it starts,
   and a clip without a record there gets no id in a character's animation set.
   `<original>` is the image itself, or a `.p4k` archive to read it from; the archive is
   only read. The image's own records and the bytes after them stay as they are.
@@ -347,41 +369,345 @@ the program ends. Listing an archive and reading its unencrypted entries need no
 ### Clips from a script of key poses
 
 `3dtocgf author <mesh.skin> <script.txt> <out.dba> --made-for <skeleton.chr> --own-clips
-<folder> [--played-on <skeleton.chr>] [--other-meshes <folder>]` makes new clips for a
+<folder> [--played-on <skeleton.chr>] [--other-meshes <folder>] [--standalone <data folder>]
+[--attached <skeleton.chr>]`
+makes new clips for a
 skinned mesh on its own skeleton. The script names clips and gives key poses on frames;
 between keys the pose is blended on every frame, and a hand or foot that both keys place
 is placed again on each frame, so it stays planted. Helper bones follow by the rules of
-`--own-clips`. Beside the database a second one, `<name>_keys.dba`, holds each key pose as
-a clip of one frame, brought back over the middle of the ground, to look at.
+`--own-clips`. The feet-lock bones the skeleton file has (`RightFoot_IKLock`, `LeftFoot_IKLock`,
+which its parameters file names in `FeetLock_Definition`) are keyed on every frame at the feet,
+as the game's own clips key them; without them the engine holds the feet at those bones' rest
+places, so a lifted foot stays down and the leg stretches. Beside the database a second one,
+`<name>_keys.dba`, holds each key pose as a clip of one frame, brought back over the middle
+of the ground, to look at.
+
+The engine registers an animation database only when its archive holds the file, so clips
+in a loose `.dba` never play. With `--standalone <data folder>` each clip is written instead
+as a single-clip file (`.caf`) at its own path under that folder, which the engine streams
+from loose files; then `animation-image` over the folder gives each its record.
+
+A head can have a skeleton of its own that the engine joins to the body's where bone names
+meet (a face's `Face` bone, say), so a body clip drives its jaw. `--attached <skeleton.chr>`
+adds that skeleton's other bones, so `turn` and `jaw` can key them: `jaw <degrees>` turns
+the `Jaw` bone about the hinge, the x axis of the bone it hangs from.
 
 The figure faces +y, its right is +x, up is +z; metres and degrees.
 
 ```text
-folder <path the clips are named under; they go in a folder named after the database file within it>
+folder <path the clips are named under; they go in a folder named after the database file within it> [exact]
+                                     (exact: the clips are named <path>/<clip>.caf as given, for a skeleton
+                                     that reads its clip files from that folder)
 clip <name> [fps <n>]
+lag <frames>                         places on bones follow the body this many frames late
+in place [forward]                   keep the figure where it starts; its travel is written out
+fingers alive <degrees>              hands never still (see below)
 base <own clip> [<frame>]            the pose the first key starts from
 key <frame> [smooth|linear|accel|decel]   how the pose arrives at this key
   from <own clip> <frame>            start this key from an own clip's pose
   like <frame>                       the pose of an earlier key, as it is (for loops)
   hips <x> <y> <z>                   where the hips are
   move <dx> <dy> <dz>                the hips moved from where they were
-  lean <forward> <right> <left turn> the hips turned
-  spine <forward> <right> <left turn>   spread over the spine bones
-  head <forward> <right> <left turn>    spread over the neck bones and the head
-  hand right|left <x> <y> <z> [elbow <x> <y> <z>] [turn <f> <r> <l>]
-  foot right|left <x> <y> <z> [knee <x> <y> <z>] [turn <toes down> <right> <left turn>]
+  lean [to] <forward> <right> <left turn>   the hips turned
+  spine [to] <forward> <right> <left turn>  spread over the spine bones
+  head [to] <forward> <right> <left turn>   spread over the neck bones and the head
+  hand right|left <x> <y> <z> [on <bone>] [elbow <x> <y> <z>] [turn <f> <r> <l>]
+                                     (on: from that bone, along the figure's directions as
+                                     the bone has them, so the hand moves with the body)
+  wrist right|left <forward> <right> <left turn>  the hand's turn on the forearm, from rest
+  foot right|left <x> <y> <z> [on <bone>] [knee <x> <y> <z>] [turn <toes down> <right> <left turn>]
   free hand|foot right|left          stop placing that hand or foot
-  shaft right|left <x> <y> <z>       the line across the knuckles follows this direction
-  point right|left <x> <y> <z>       the fingers' direction
-  fingers right|left curl <degrees> | <own clip> <frame>
-  turn <bone> <forward> <right> <left turn>
+  shaft right|left <x> <y> <z>       the line across the knuckles, from the index finger's
+                                     first knuckle to the little finger's
+  point right|left <x> <y> <z>       the fingers' direction, from the wrist to the middle of
+                                     those two knuckles
+  fingers right|left curl [to] <degrees> | relax | <own clip> <frame>
+                                     (to: from rest, not added; relax: as a hand hangs)
+  turn <bone> <forward> <right> <left turn>   any bone, by name
+  jaw <degrees>                      the mouth opened so far from rest (0 closes it)
+  picture                            draw this key beside the output (see below)
 ```
 
 A key starts from the key before it, so each key states only what changes. Leans add to
-what is there; a hand's or foot's `turn` counts from how it rests.
+what is there. With `to`, a lean is set from rest instead: the hips from upright, the spine
+on the hips, the neck and head on the chest. That makes it easy to spin first and fall
+after without adding the turns up by hand. A hand's or foot's `turn` counts from how it
+rests. The line `author` prints on each key gives the hips', chest's and head's turn in
+all, in the same three numbers.
+
+A hand placed `on` a bone of the trunk (`on Spine3`, `on Hips`) rides with it between keys
+instead of holding still in space. With `lag` it follows that bone a few frames late, so
+the arms trail the trunk's moves. Between a place on a bone and one in space the hand
+blends through space.
+
+Fingers blend between keys like every bone, with the key's ease, and a `fingers` line holds
+until the next one. `fingers right relax` gives a hand as it hangs: each joint, the first
+knuckle and the fingertip included, curls a little from rest, more toward the little finger.
+With `fingers alive <degrees>` in a clip, every key that does not set a hand's fingers gets
+the relaxed hand, and every other such key curls it that many degrees more, so the hands
+are never still.
+
+A clip with `in place` is written with the figure staying where it starts. The hips' travel
+over the ground is taken out of every frame (with `in place forward`, only the forward
+part). The travel is written as `<database>_<clip>_travel.txt` beside the output: one line
+per frame giving the metres right, forward and up from frame 0. A scene or the game's
+movement can then carry the figure along it. Feet held in space slide back by the travel in
+the clip; the carrying puts them back.
+
+A placed hand keeps its turn on the forearm, so the wrist does not bend as the arm or trunk
+moves; between keys that turn blends evenly, with no jump at the wrist. `wrist` sets it
+along the figure's own directions as the forearm has them. A hand's `turn`, `point` and
+`shaft` are worked out after every other line of the key, so their order does not matter:
+`point` alone or `shaft` alone turns the hand the least way to match, and with both the
+fingers point exactly and the knuckle line comes as near the shaft as that allows (exactly,
+when the two are square to each other).
+
+Each clip is read on every frame once it is made. For each arm and leg, `author` prints:
+
+- how far the elbow or knee folds;
+- how far the wrist or ankle is from the nearest way the skeleton's own clips hold it (from
+  rest when there are none);
+- how far the hand or foot is from the shoulder or hip, as a share of the limb's length.
+
+It also warns, naming the frames and the script's keys either side, when:
+
+- a wrist or ankle is more than 45 degrees from any such hold;
+- an elbow or knee folds more than 150 degrees;
+- a knee bends backwards;
+- an elbow points into the body;
+- a limb is all but straight (98% of its length or more, and straighter than the own clips
+  hold it);
+- a limb's bones are more than 3% longer or shorter than the own clips make them;
+- the flesh of an upper arm, forearm, thigh or shin moves more than 3 cm nearer to or
+  further from its bone than it is bound, past what the own clips do to it (a joint
+  collapsing or bulging);
+- the posed mesh goes more than 1 cm below the ground anywhere but the feet (a knee, a hand
+  or the head through the floor), named by the bone the flesh hangs on, deepest first. The
+  feet have their own line: how low they go.
+
+On each key it also prints where the hips, head, hands and feet are, and how low and high
+the posed mesh goes, with the bone the lowest point hangs on. A key with the word `picture`
+is drawn, front and side with the ground as a red line, as `<database>_<clip>_frame<n>.png`
+beside the output.
+
+`look <mesh.skin> <animation> <out folder>` does the same for any clip, without writing
+one: measurements and a picture of chosen frames (`--frames 0,10,20`; five spread over the
+clip by default), then the read-out above for the whole clip. `--clip` names a clip of a
+database, and `--own-clips` gives the clips to measure against.
+
+These are warnings; the clip is still written as the script asks. One thing is changed at
+each key: a hand or foot placed past its limb's length is brought in to that length, along
+the line from where the shoulder or hip is in that key. The output names the key, and the
+place then stays where the key put it whatever the body does. A hand placed past 97% of the
+arm's length is warned of at its key: the elbow is all but straight there and snaps as the
+body moves.
 
 `export-glb` also takes a single-clip file (`.caf`) as its animation, to view a skeleton's
-own clips. Such files are read, not written.
+own clips, including those `author --standalone` writes.
+
+### Swapping, adding and pruning parts
+
+`parts <mesh.skin>` lists a skinned mesh's parts. For each sub-material and each of the
+largest connected pieces, it gives the vertices, triangles, box and the bones they mostly
+hang on. `parts <mesh.skin> <plan.txt> <out.skin>` changes the mesh as the plan says and
+writes the result with its `.skinm`.
+
+```text
+# notes start with #; paths are taken from the plan's folder, quoted when they hold spaces
+material <file.mtl>                          the mesh's material file, when it is not found
+prune <choice>                               take the chosen triangles away
+add <other.skin> [<choice>] [in place]       add the chosen part of another mesh (all of it
+                                             without a choice)
+swap <choice> with <other.skin> [<choice>] [in place]   prune, then add
+chain <choice> on <bone> [bones <n>] [name <prefix>]    a chain of bones along each strand
+skeleton <file.chr>                          also write a copy of this skeleton file with
+                                             the bones the mesh gained
+```
+
+A choice is one of the following, or several joined with `and`:
+
+- `all`;
+- `material <name or number>`;
+- `bone <name>`: triangles whose corners all hang mostly on that bone or a bone under it;
+- `box <x0> <y0> <z0> <x1> <y1> <z1>`: triangles whose middle is in the box, in metres;
+- `piece <number>`: a connected piece, numbered as the list shows them.
+
+An added part keeps its skinning:
+
+- **Bones.** Each bone it hangs on is found in this mesh's skeleton by name. A bone the
+  skeleton lacks is added under the nearest bone above it that the skeleton has.
+- **Placement.** The part is carried from where its own skeleton holds those bones to where
+  this skeleton holds them, so a mouth lands in this head's mouth. `in place` leaves it
+  where it was.
+- **Materials.** Its sub-materials are found in this mesh's material file by name. Any that
+  are missing are added to a copy of that file, written beside the output and named after
+  it.
+- **Vertex alpha.** A vertex whose alpha carried its sub-material's number keeps that rule
+  under its new number.
+
+Example: a mesh baked from a posed model has an inner mouth that does not move, and
+another character's head has one hanging on `Jaw`. List the mesh to find its mouth
+(`parts baked.skin`), then:
+
+```text
+swap material mouth_m with "../other/head_mouth.skin"
+```
+
+The output names the bones it added. Clips move those bones only when the character gives
+the game the same bones, as a head's own skeleton does when the character definition joins
+it. A warning says when an added part lands where the mesh already has corners, a sign it
+was added twice: a `bone` choice takes the bones under it too, and in a face's skeleton
+`Jaw` often hangs under `Face`. The written mesh has no lower detail levels and no blend shapes.
+
+#### Strands: braids, locks and cables that swing
+
+`chain <choice> on <bone>` puts a chain of bones along each strand of the chosen
+triangles, hung from the bone named (usually `Head`), and hangs the strand on it:
+
+- **Strands and beads.** A strand is a connected piece at least half as large as the
+  largest chosen. Smaller pieces (beads, rings) go with the strand whose middle line passes
+  nearest, at that place along it.
+- **Joints.** A chain runs from the strand's corner nearest the bone to its farthest. Its
+  joints sit on the strand's middle line, at even steps measured along the mesh, so a
+  curved braid keeps its curve. `bones <n>` sets how many bones each strand gets: 12 by
+  default, enough for a long braid to bend smoothly out of the scalp.
+- **Weights.** Each vertex is shared between the two bones nearest it along the strand, so
+  the strand bends smoothly at every joint. The first half bone shares with the bone it
+  hangs from.
+- **Bone axes.** Each bone's x axis runs along the strand and its y axis across the body,
+  as the pendulum hinge below wants them.
+- **Names.** Bones are named `<prefix><strand>_<nn>` (`Strand1_00` by default; `name Braid`
+  gives `Braid1_00`).
+
+The game moves only the bones its skeleton file has, so add a `skeleton <file.chr>` line.
+It writes `<output>_skeleton.chr`, a copy of that file with the new bones under their
+parents and its other chunks as they were.
+
+To make them swing, give `character-definition` the copied skeleton and `--pendulum
+<prefix>`. Each bone whose name begins with the prefix gets a pendulum attachment set by its
+place along its chain:
+
+- a hinged swing (type 2) with its normal turned 90 degrees onto the bone's y axis, so each
+  strand swings front to back in its own plane and does not wrap round the head;
+- 60 frames a second and a redirect of 1;
+- a swing of 60 degrees at the root and of 180 degrees split three ways further along;
+- damping from 12 at the root to 8 at the tip, with no stiffness, so the strand follows
+  its weight;
+- each bone's length as its simulation axis.
+
+These settings were found by testing in a client.
+
+#### Collision for swinging strands
+
+`--proxies <bone>[;<bone>]` with `character-definition` puts a collision proxy on each bone
+named. A proxy is a rounded box, fitted to the flesh of the definition's skinned meshes
+(read under the out folder) that hangs mostly on that bone:
+
+- it runs along the flesh's own axes, from the 2nd to the 98th share of it on each;
+- it is rounded by up to 4 cm, with 1 cm added all round.
+
+A bone with too little flesh gets no proxy, and the output says so.
+
+The pendulum bones then collide with every proxy. Each bone is a capsule along its length.
+Its radius is the thickness of its own strand round it (the 90th share of its vertices'
+distances), thinned to keep 5 mm clear of the nearest proxy at rest. The first bone of
+each chain sits in the scalp and does not collide.
+
+The engine skips a proxy for any bone whose joint starts within the two radii and a
+millimetre of it, and that bone is then never pushed out of it. A check after writing
+reports:
+
+- each strand bone that starts that near a proxy;
+- each strand bone that overlaps a proxy at rest, so that it is pushed every frame;
+- how many body vertices within a strand's reach (as far from its root as the chain is
+  long) lie more than 1 cm outside every proxy, how far out the worst is, and the bone it
+  hangs on. A strand can pass into the body there; name that bone too.
+
+### Putting a posed statue on a skeleton
+
+A static mesh baked from a posed character (a statue) has no bones. Parts of it were often
+made from skinned meshes that exist on their own, such as a body, a head or an undersuit,
+vertex for vertex. Posing moves vertices but never their texture coordinates.
+`rig <posed model> <plan.txt> <out.glb>` uses those parts to put the whole statue on a
+skeleton. The model is a `.glb` or `.obj`; `export-glb` makes a `.glb` of a stored mesh.
+
+```text
+skeleton <file.chr>                              the skeleton to put the statue on
+match <material> with <mesh.skin> [<its material>]   a part made from that skinned mesh
+```
+
+- **Matching.** Each matched part is paired with its skinned mesh vertex for vertex, by the
+  texture coordinates of each triangle's corners. A mirrored or repeated island is settled
+  by which candidate keeps the edge lengths to the vertices around it. A part with under
+  95% of its vertices paired is not used. The output gives how much matched edges changed
+  length, since a pose bends the mesh at its joints.
+- **The pose.** Each bone's posed place and turn is fitted to the matched vertices that hang
+  on it, weighted by how much they hang on it, then refined in rounds. A bone needs at
+  least 12 such vertices. A bone that lands more than 3 cm off its rest distance from its
+  parent's joint is not trusted. Such bones, and bones with no matched vertices, keep
+  their rest place under their parent, and the output names them. The output also gives
+  how far the matched vertices land from the statue with the fitted bones.
+- **Weights.** A matched vertex takes its skinned mesh's weights, mapped onto the skeleton
+  by bone name (or to the nearest bone above that it has). Any other vertex, such as
+  armour or hair, blends the weights of the six nearest matched vertices by distance, and
+  is smoothed along the mesh four times.
+- **Back to rest.** Every vertex is carried back from the pose to the skeleton's rest
+  through the blend of its bones. A matched vertex whose bones rest where the skeleton
+  has them takes its skinned mesh's own place exactly.
+
+The result is a skinned `.glb` on the whole skeleton, with the statue's materials and
+pictures. Convert it as any other.
+
+### Helper nodes on a model
+
+A carryable model has helper nodes the game finds by name, such as grip points
+(`grip_right_1`, `grip_left_1`) where hands take hold. `helpers <model.cgf>` lists a static
+mesh's helpers. `helpers <model.cgf> <list.txt> <out.cgf>` adds, replaces or takes them
+away as the list says, and copies the `.cgfm` beside the output:
+
+```text
+<name> <x> <y> <z> [<forward> <right> <left turn>]   at a place in the model, turned
+<name> from <other.cgf> [<its name>]                 placed as another model has it
+-<name>                                              take it away
+```
+
+A helper hangs on the model's first node and is laid out as the game's own helpers are.
+
+### Checking a skeleton against its meshes
+
+A skeleton file can rest some bones (helper bones, typically) at other places under their
+parents than its meshes were bound to them. The game's own clips key those bones on every
+frame, so this never shows there. Any other clip leaves them where the file rests them, and
+forearms and shoulders bend out of shape. `check-skeleton <skeleton.chr> <out.chr>
+<mesh.skin>... [--own-clips <folder>]` does two things:
+
+- It lists each such bone, worst first, with how far away it rests and how much it is
+  turned, and whether the own clips key it.
+- It writes a copy of the skeleton file with those bones resting where the meshes are
+  bound. Use the copy as the character's skeleton for clips made elsewhere.
+
+### Armour without a body under it
+
+Armour or clothing made to be worn has gaps at the neck, the armpits and the sides of the
+chest, and through them the sky shows where a body should be. Converting a skinned model
+looks from each bone that carries flesh in 256 directions. A direction that leaves every
+triangle, running square to the bone, is a gap; the open ends of a sleeve or a collar run
+along the bone and do not count. When a quarter or more of the bones are seen through
+gaps, a warning lists the worst, with the share of directions and which way they face. A
+whole body shows a few at its ends (heels, eyelids), well under that.
+
+- `--body <body.skin>` with `convert` puts a body under the model. The body is joined to the
+  model's mesh, each vertex carried from where the body's skeleton holds its bones to where
+  the model's holds them. A skin lists only the bones it hangs on, so the body may bring
+  bones the model does not use. With `--skeleton` named, those bones are taken from that
+  file and a bone it lacks is refused (`reshape` puts a body made for another skeleton on
+  it). Without one, they keep the body's own places, with a warning. When the body has to
+  be carried more than 2 cm, the warning names `check-skeleton`, because the two skeletons
+  disagree. The body's material file gives its sub-materials, after any `--materials`. The
+  body is joined before `--height`, so the enlarged set has it too.
+- `3dtocgf see-through <mesh.skin>...` checks skinned meshes worn together, those after the
+  first carried onto its skeleton by bone names. It prints how many bones were looked from
+  and each one seen through gaps.
 
 ### Materials
 
@@ -403,6 +729,15 @@ own clips. Such files are read, not written.
   not have. No layer file is copied: the material file names them
   by their library path. The library is the user's own; nothing from one is in this
   repository.
+- **Materials from source material files.** `--materials "<a.mtl>;<b.mtl>"` with
+  `convert` takes each material, by name and case aside, from the first source material
+  file that has a sub-material of that name, with all its textures and settings, and
+  keeps the mesh's material order. A name no source has is written as made from the model,
+  with a warning. A source file that cannot be read stops the run before anything is
+  written. `3dtocgf material-from <mesh> <out.mtl> <source.mtl>...` does the same for a
+  mesh (`.skin` or `.cgf`) already written, going by its own material file's names and
+  order, and lists where each one came from. `export-glb` keeps a stored mesh's material
+  names, so a mesh exported, edited and converted back keeps its names too.
 - `3dtocgf texture <file.dds> <out.png>` writes a stored texture as a picture.
 - The compare view and `export-glb` find a converted material's layers only in a folder
   above the converted file that holds them by their library path. Layered materials are

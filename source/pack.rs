@@ -498,6 +498,205 @@ pub struct CharacterDefinition<'a> {
     /// The game's data (its large archive, read only, or a data folder), to check that every
     /// file named exists there or under `out`, and that the definition's own name is new.
     pub source: Option<&'a Path>,
+    /// Name beginnings of bone chains (strands) to swing as pendulums. The skeleton file
+    /// must be under `out`, where its bones are read.
+    pub pendulums: &'a [String],
+    /// Bones to put collision proxies on, each fitted to the flesh of the skinned meshes
+    /// under `out` that hangs mostly on it. The pendulum bones then collide with them.
+    pub proxies: &'a [String],
+}
+
+/// Pendulum settings by place along a chain: the root bone is zone 0, the others share
+/// zones 1 to 3 in thirds. Found in a client by test (a 4-bone braid, then 12 bones with
+/// each later zone's swing split three ways): hinged swing (type 2), its normal turned 90
+/// degrees onto each bone's y axis, so a strand built across the body swings front and
+/// back in its own plane.
+const PENDULUM_MAX_ANGLE: [f32; 4] = [60.0, 180.0, 180.0, 180.0];
+const PENDULUM_DAMPING: [f32; 4] = [12.0, 12.0, 10.0, 8.0];
+const PENDULUM_STIFFNESS: f32 = 0.0;
+
+fn pendulum_zone(k: usize, n: usize) -> usize {
+    if k == 0 || n < 2 {
+        0
+    } else {
+        1 + ((k - 1) * 3 / (n - 1)).min(2)
+    }
+}
+
+/// A `CA_BONE` pendulum attachment for each bone of the skeleton whose name begins with
+/// one of `prefixes`: its chain is the run of such bones from one whose parent is not one.
+pub fn pendulum_attachments(skeleton: &crate::skeleton::Skeleton, prefixes: &[String]) -> Vec<crate::xmlb::Element> {
+    let swung = |b: &crate::skeleton::Bone| prefixes.iter().any(|p| b.name.to_ascii_lowercase().starts_with(&p.to_ascii_lowercase()));
+    let bones = &skeleton.bones;
+    let mut out = Vec::new();
+    for (i, bone) in bones.iter().enumerate() {
+        if !swung(bone) {
+            continue;
+        }
+        // Place along the chain and the chain's length in bones.
+        let mut k = 0;
+        let mut at = bone.parent.map(|p| p as usize);
+        while let Some(p) = at.filter(|&p| swung(&bones[p])) {
+            k += 1;
+            at = bones[p].parent.map(|q| q as usize);
+        }
+        let mut n = k + 1;
+        let mut tip = i;
+        let mut length = None;
+        while let Some((c, child)) = bones.iter().enumerate().find(|(_, c)| c.parent == Some(tip as u32) && swung(c)) {
+            if length.is_none() {
+                let d = [0, 1, 2].map(|a| child.world.position[a] - bones[tip].world.position[a]);
+                length = Some((d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt());
+            }
+            n += 1;
+            tip = c;
+        }
+        // The tip takes the length of the bone above it.
+        let length = length.unwrap_or_else(|| {
+            let p = bone.parent.map_or(i, |p| p as usize);
+            let d = [0, 1, 2].map(|a| bone.world.position[a] - bones[p].world.position[a]);
+            (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt()
+        });
+        let zone = pendulum_zone(k, n);
+        let split = if n > 4 && k > 0 { 3.0 } else { 1.0 };
+        let max_angle = (PENDULUM_MAX_ANGLE[zone] / split).round().max(1.0);
+        let attributes: Vec<(String, String)> = [
+            ("Type", "CA_BONE".to_string()),
+            ("AName", format!("{}_sim", bone.name)),
+            ("RelRotation", "1,0,0,0".to_string()),
+            ("RelPosition", "0,0,0".to_string()),
+            ("BoneName", bone.name.clone()),
+            ("PA_PendulumType", "2".to_string()),
+            ("PA_HRotation", "90".to_string()),
+            ("PA_FPS", "60".to_string()),
+            ("PA_MaxAngle", format!("{max_angle}")),
+            ("PA_Redirect", "1".to_string()),
+            ("PA_Damping", format!("{}", PENDULUM_DAMPING[zone])),
+            ("PA_Stiffness", format!("{PENDULUM_STIFFNESS}")),
+            ("PA_SimulationAxis", format!("{length:.4},0,0")),
+            ("Flags", "0".to_string()),
+            ("VisFlags", "15".to_string()),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v))
+        .collect();
+        out.push(crate::xmlb::Element { tag: "Attachment".to_string(), attributes, ..Default::default() });
+    }
+    out
+}
+
+/// Collision proxies (`CA_PROX`) on the named bones, fitted to the flesh of `skins` that
+/// hangs mostly on each, and collision for the pendulum attachments `swung`: each bone's
+/// capsule from its strand (see `collide::capsules`), listed with every proxy. Returns the
+/// proxies and lines on what was made and what the check found.
+fn collision(bones: &crate::skeleton::Skeleton, skins: &[PathBuf], names: &[String], swung: &mut [crate::xmlb::Element]) -> Result<(Vec<crate::xmlb::Element>, Vec<String>), String> {
+    use crate::collide;
+    let find = |name: &str| bones.bones.iter().position(|b| b.name.eq_ignore_ascii_case(name));
+    let swung_at: Vec<(usize, f32)> = swung
+        .iter()
+        .filter_map(|a| {
+            let bone = find(a.attribute("BoneName")?)?;
+            let length = a.attribute("PA_SimulationAxis")?.split(',').next()?.parse().ok()?;
+            Some((bone, length))
+        })
+        .collect();
+    let is_swung = |b: usize| swung_at.iter().any(|s| s.0 == b);
+    let mut body: Vec<([f32; 3], Option<usize>)> = Vec::new();
+    let mut strand: Vec<([f32; 3], usize)> = Vec::new();
+    for path in skins {
+        let skin = crate::report::read_skin(path).map_err(|e| e.to_string())?;
+        for (p, on) in skin.mesh.positions.iter().zip(collide::heaviest(&skin.mesh, &skin.skeleton, bones)) {
+            match on {
+                Some(b) if is_swung(b) => strand.push((*p, b)),
+                _ => body.push((*p, on)),
+            }
+        }
+    }
+    let mut proxies = Vec::new();
+    let mut skipped = Vec::new();
+    for name in names {
+        let bone = find(name).ok_or_else(|| format!("nothing written: the skeleton has no bone {name} to put a proxy on"))?;
+        let points: Vec<[f32; 3]> = body.iter().filter(|(_, on)| *on == Some(bone)).map(|(p, _)| *p).collect();
+        match collide::fit(&format!("prox_{}", bones.bones[bone].name), bone, &points) {
+            Some(proxy) => proxies.push(proxy),
+            None => skipped.push(format!("{name} ({} vertices)", points.len())),
+        }
+    }
+    if proxies.is_empty() {
+        return Err(format!("nothing written: too little flesh hangs mostly on any of the bones named to fit a proxy: {}", skipped.join(", ")));
+    }
+    let roots: Vec<usize> = swung_at.iter().filter(|(b, _)| !matches!(bones.bones[*b].parent, Some(p) if is_swung(p as usize))).map(|s| s.0).collect();
+    let swings = collide::capsules(bones, &swung_at, &roots, &strand, &proxies);
+    for (attachment, swing) in swung.iter_mut().zip(&swings) {
+        if swing.capsule <= 0.0 {
+            continue;
+        }
+        let at = attachment.attributes.iter().position(|(k, _)| k == "Flags").unwrap_or(attachment.attributes.len());
+        let mut extra = vec![
+            ("PA_CapsuleX".to_string(), format!("{:.4}", swing.length / 2.0)),
+            ("PA_CapsuleY".to_string(), format!("{:.4}", swing.capsule)),
+            ("PA_ProjectionType".to_string(), "1".to_string()),
+        ];
+        extra.extend(proxies.iter().enumerate().map(|(k, p)| (format!("PA_Proxy{k:02}"), p.name.clone())));
+        attachment.attributes.splice(at..at, extra);
+    }
+    // Each chain reaches as far from its root as it is long.
+    let chains: Vec<(usize, f32)> = roots
+        .iter()
+        .map(|&root| {
+            let mut long = 0.0;
+            let mut at = Some(root);
+            while let Some(b) = at {
+                long += swung_at.iter().find(|s| s.0 == b).map_or(0.0, |s| s.1);
+                at = bones.bones.iter().enumerate().find(|(c, x)| x.parent == Some(b as u32) && is_swung(*c)).map(|(c, _)| c);
+            }
+            (root, long)
+        })
+        .collect();
+    let found = collide::check(bones, &swings, &chains, &proxies, &body);
+    let mut lines = vec![format!(
+        "{} proxies ({}); {} of {} swinging bones collide with them",
+        proxies.len(),
+        proxies.iter().map(|p| p.name.as_str()).collect::<Vec<_>>().join(", "),
+        swings.iter().filter(|s| s.capsule > 0.0).count(),
+        swings.len()
+    )];
+    if !skipped.is_empty() {
+        lines.push(format!("no proxy on {}: too little flesh hangs mostly on them", skipped.join(", ")));
+    }
+    for (bone, proxy, gap) in &found.skipped {
+        lines.push(format!("warning: {bone} starts {:.3} m inside {proxy}'s reach, so it is never pushed out of it", -gap + collide::PIVOT_SKIP));
+    }
+    for (bone, proxy, depth) in &found.overlapping {
+        lines.push(format!("warning: {bone} overlaps {proxy} by {depth:.3} m at rest, so it is pushed every frame"));
+    }
+    let (open, within, worst, on) = &found.open;
+    if *open > 0 {
+        lines.push(format!("warning: {open} of the {within} body vertices a strand can reach lie outside every proxy, up to {worst:.3} m (most on {on}); a strand can pass into the body there"));
+    } else if *within > 0 {
+        lines.push(format!("all {within} body vertices a strand can reach are inside a proxy"));
+    }
+    let made = proxies
+        .iter()
+        .map(|p| {
+            let (place, turn) = p.on_bone(bones);
+            let list = |v: &[f32]| v.iter().map(|x| format!("{x:.6}")).collect::<Vec<_>>().join(",");
+            crate::xmlb::Element {
+                tag: "Attachment".to_string(),
+                attributes: vec![
+                    ("Type".to_string(), "CA_PROX".to_string()),
+                    ("AName".to_string(), p.name.clone()),
+                    ("RelRotation".to_string(), list(&turn)),
+                    ("RelPosition".to_string(), list(&place)),
+                    ("BoneName".to_string(), bones.bones[p.bone].name.clone()),
+                    ("ProxyParams".to_string(), list(&[p.half[0], p.half[1], p.half[2], p.radius])),
+                    ("ProxyPurpose".to_string(), "0".to_string()),
+                ],
+                ..Default::default()
+            }
+        })
+        .collect();
+    Ok((made, lines))
 }
 
 /// `character_definition`: write a character definition (`.cdf`) from scratch: a skeleton
@@ -562,12 +761,33 @@ pub fn character_definition(c: &CharacterDefinition) -> Result<String, String> {
     if !missing.is_empty() {
         return Err(format!("nothing written: neither the game's data nor {} holds {}", c.out.display(), missing.join(", ")));
     }
+    let mut swinging = 0;
+    let mut notes = Vec::new();
+    if !c.pendulums.is_empty() || !c.proxies.is_empty() {
+        let file = c.out.join(native(&skeleton));
+        let bones = crate::report::read_skeleton(&file).map_err(|e| format!("the pendulum and proxy bones are read from the skeleton file under the out folder: {e}"))?;
+        let mut swung = pendulum_attachments(&bones, c.pendulums);
+        if !c.pendulums.is_empty() && swung.is_empty() {
+            return Err(format!("nothing written: {} has no bone whose name begins with {}", file.display(), c.pendulums.join(" or ")));
+        }
+        if !c.proxies.is_empty() {
+            let skins: Vec<PathBuf> = c.skins.iter().map(|e| c.out.join(native(&normal(e.split('=').next().unwrap_or(e))))).filter(|p| p.is_file()).collect();
+            if skins.is_empty() {
+                return Err(format!("nothing written: the proxies are fitted to the skinned meshes, and none of them is under {}", c.out.display()));
+            }
+            let (proxies, lines) = collision(&bones, &skins, c.proxies, &mut swung)?;
+            notes.extend(lines);
+            attachments.extend(proxies);
+        }
+        swinging = swung.len();
+        attachments.extend(swung);
+    }
     if let Some(source) = c.source {
         if data_has(source, &path)? {
             return Err(format!("nothing written: the game's data already holds {path}; a mounted pack would leave that one in use"));
         }
     }
-    let count = attachments.len();
+    let count = attachments.iter().filter(|a| a.attribute("Type") == Some("CA_SKIN")).count();
     let tree = Element {
         tag: "CharacterDefinition".to_string(),
         children: vec![
@@ -583,6 +803,13 @@ pub fn character_definition(c: &CharacterDefinition) -> Result<String, String> {
     let bytes = crate::xmlb::write(&tree);
     fs::write(&target, &bytes).map_err(|e| format!("{}: {e}", target.display()))?;
     let mut text = format!("wrote {} ({} bytes): skeleton {skeleton}, {count} skinned mesh{}\n", target.display(), bytes.len(), if count == 1 { "" } else { "es" });
+    if swinging > 0 {
+        text.push_str(&format!("{swinging} bones swing as pendulums\n"));
+    }
+    for line in &notes {
+        text.push_str(line);
+        text.push('\n');
+    }
     if c.source.is_none() {
         text.push_str("not checked against the game's data: give source to check that every file named exists\n");
     }
@@ -710,6 +937,8 @@ mod tests {
             skeleton: "Objects/Characters/x/x_skeleton_mx.chr",
             skins: &["Objects/Characters/x/body.skin".to_string()],
             source: Some(&game),
+            pendulums: &[],
+            proxies: &[],
         })
         .unwrap();
         assert!(report.contains("1 skinned mesh"), "{report}");
@@ -724,9 +953,31 @@ mod tests {
             skeleton: "Objects/Characters/x/x_skeleton_mx.chr",
             skins: &["Objects/Characters/x/arms.skin".to_string()],
             source: Some(&game),
+            pendulums: &[],
+            proxies: &[],
         })
         .unwrap_err();
         assert!(refused.contains("arms.skin"), "{refused}");
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn strand_bones_swing_by_their_place_along_the_chain() {
+        let at = |position: [f32; 3]| crate::skeleton::Transform { rotation: [0.0, 0.0, 0.0, 1.0], position };
+        let mut bones = vec![("Root".to_string(), None, at([0.0, 0.0, 0.0])), ("Head".to_string(), Some(0), at([0.0, 0.0, 1.6]))];
+        for k in 0..12u32 {
+            bones.push((format!("Braid1_{k:02}"), Some(if k == 0 { 1 } else { k + 1 }), at([0.0, -0.1, 1.6 - 0.05 * k as f32])));
+        }
+        let skeleton = crate::skeleton::Skeleton::from_world(&bones).unwrap();
+        let swung = pendulum_attachments(&skeleton, &["braid".to_string()]);
+        assert_eq!(swung.len(), 12);
+        let get = |k: usize, key: &str| swung[k].attribute(key).unwrap().to_string();
+        assert_eq!((get(0, "BoneName"), get(0, "Type"), get(0, "PA_PendulumType"), get(0, "PA_HRotation")), ("Braid1_00".into(), "CA_BONE".into(), "2".into(), "90".into()));
+        // The root swings 60 degrees; the rest 180 split three ways; damping falls to the tip.
+        assert_eq!((get(0, "PA_MaxAngle"), get(1, "PA_MaxAngle"), get(11, "PA_MaxAngle")), ("60".into(), "60".into(), "60".into()));
+        assert_eq!((get(0, "PA_Damping"), get(1, "PA_Damping"), get(6, "PA_Damping"), get(11, "PA_Damping")), ("12".into(), "12".into(), "10".into(), "8".into()));
+        assert_eq!(get(5, "PA_SimulationAxis"), "0.0500,0,0");
+        assert_eq!(get(11, "PA_SimulationAxis"), "0.0500,0,0", "the tip takes the length of the bone above it");
+        assert_eq!(pendulum_attachments(&skeleton, &["hair".to_string()]), []);
     }
 }

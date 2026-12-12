@@ -25,6 +25,5 @@ Keep working exploits, and model or archive files made to trigger a problem, out
 
 ## Release security
 
-- Each release is built by this repository's release workflow on GitHub from the commit its tag marks, with the SHA-256 of `3dtocgf.exe` in `SHA256SUMS.txt`. The release is not code signed.
+- The maintainer builds each release, for Windows and Linux, from the commit its tag marks, and publishes it as an immutable GitHub release: once published, its files and its tag cannot be changed. GitHub keeps a signed attestation of the release's files; `gh release verify-asset <tag> <file> -R LevyBytes/3D-to-CGF` checks a downloaded file against it. The release is not code signed.
 - Never commit signing material, tokens, or model or archive files.
-- Publishing a release is the maintainer's action.

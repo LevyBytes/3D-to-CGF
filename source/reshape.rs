@@ -205,6 +205,86 @@ pub fn bound(full: &Skeleton, bind: &Skeleton, settled: &[u32]) -> (Skeleton, Ve
 /// skeleton (by `stride` for a bone that rests on its parent, or has none). A bone that
 /// only holds numbers (see `holders`) keeps its keys as they are. Keys fall on the frames
 /// the clip has them for that bone.
+/// A body's frame: right, forward and up, from the line up the trunk and the line across it.
+fn body_frame(up: V3, across: V3) -> Option<[V3; 3]> {
+    let unit3 = |v: V3| {
+        let l = length(v);
+        (l > 1e-6).then(|| [v[0] / l, v[1] / l, v[2] / l])
+    };
+    let u = unit3(up)?;
+    let d = across[0] * u[0] + across[1] * u[1] + across[2] * u[2];
+    let r = unit3([across[0] - u[0] * d, across[1] - u[1] * d, across[2] - u[2] * d])?;
+    // Forward is up x right for a figure facing +y with +x on its right and +z up.
+    let f = [u[1] * r[2] - u[2] * r[1], u[2] * r[0] - u[0] * r[2], u[0] * r[1] - u[1] * r[0]];
+    Some([r, f, u])
+}
+
+/// Turn each arm and leg bone of `own` (posed as `world`), parents first, about its joint
+/// with everything under it, so that it points, in the body's frame, as the same bone of
+/// `made_for` (posed as `them`) points in that figure's frame. The body's frame for the arms
+/// is the line from Spine3 to the Neck and the shoulder line; for the legs, the line from
+/// the Hips to the first spine bone and the hip line. Each bone keeps the twist its turn gave
+/// it. A figure whose arms rest at other angles from its trunk than the clip's figure then
+/// holds its arms where the clip's figure does, in front of the trunk or beside it.
+fn align_limbs(made_for: &Skeleton, own: &Skeleton, them: &[Transform], world: &mut [Transform]) {
+    use crate::skeleton::{multiply, unit};
+    let find = |s: &Skeleton, name: &str| s.bones.iter().position(|b| b.name.eq_ignore_ascii_case(name));
+    let both = |name: &str| Some((find(made_for, name)?, find(own, name)?));
+    let spine = ["Spine1", "Spine"].iter().find_map(|n| both(n));
+    let frames = |world: &[Transform]| -> Option<([V3; 3], [V3; 3])> {
+        let (chest, neck, rarm, larm) = (both("Spine3")?, both("Neck")?, both("RightArm")?, both("LeftArm")?);
+        let mine = body_frame(sub(world[neck.1].position, world[chest.1].position), sub(world[rarm.1].position, world[larm.1].position))?;
+        let theirs = body_frame(sub(them[neck.0].position, them[chest.0].position), sub(them[rarm.0].position, them[larm.0].position))?;
+        Some((theirs, mine))
+    };
+    let leg_frames = |world: &[Transform]| -> Option<([V3; 3], [V3; 3])> {
+        let (hips, low) = (both("Hips")?, spine?);
+        let (rleg, lleg) = (both("RightUpLeg")?, both("LeftUpLeg")?);
+        let mine = body_frame(sub(world[low.1].position, world[hips.1].position), sub(world[rleg.1].position, world[lleg.1].position))?;
+        let theirs = body_frame(sub(them[low.0].position, them[hips.0].position), sub(them[rleg.0].position, them[lleg.0].position))?;
+        Some((theirs, mine))
+    };
+    let under: Vec<Vec<usize>> = {
+        let mut kids = vec![Vec::new(); own.bones.len()];
+        for (b, bone) in own.bones.iter().enumerate() {
+            if let Some(p) = bone.parent {
+                kids[p as usize].push(b);
+            }
+        }
+        kids
+    };
+    for (bone, next, legs) in [("Arm", "ForeArm", false), ("ForeArm", "Hand", false), ("UpLeg", "Leg", true), ("Leg", "Foot", true)] {
+        for side in ["Right", "Left"] {
+            let (Some(b), Some(c)) = (both(&format!("{side}{bone}")), both(&format!("{side}{next}"))) else { continue };
+            let Some((theirs, mine)) = (if legs { leg_frames(world) } else { frames(world) }) else { continue };
+            let t = sub(them[c.0].position, them[b.0].position);
+            let coords = [0, 1, 2].map(|k| t[0] * theirs[k][0] + t[1] * theirs[k][1] + t[2] * theirs[k][2]);
+            let want: V3 = std::array::from_fn(|i| coords[0] * mine[0][i] + coords[1] * mine[1][i] + coords[2] * mine[2][i]);
+            let now = sub(world[c.1].position, world[b.1].position);
+            let (ln, lw) = (length(now), length(want));
+            if ln < 1e-6 || lw < 1e-6 {
+                continue;
+            }
+            let (n, w) = (now.map(|v| v / ln), want.map(|v| v / lw));
+            let d = n[0] * w[0] + n[1] * w[1] + n[2] * w[2];
+            if d > 0.999_999 {
+                continue;
+            }
+            let axis = [n[1] * w[2] - n[2] * w[1], n[2] * w[0] - n[0] * w[2], n[0] * w[1] - n[1] * w[0]];
+            let turn = if d < -0.999_999 { continue } else { unit([axis[0], axis[1], axis[2], 1.0 + d]) };
+            // The bone and everything under it, about the joint.
+            let pivot = world[b.1].position;
+            let mut stack = vec![b.1];
+            while let Some(x) = stack.pop() {
+                world[x].rotation = unit(multiply(turn, world[x].rotation));
+                let off = rotate(turn, sub(world[x].position, pivot));
+                world[x].position = [pivot[0] + off[0], pivot[1] + off[1], pivot[2] + off[2]];
+                stack.extend(under[x].iter().copied());
+            }
+        }
+    }
+}
+
 pub fn carried(made_for: &Skeleton, own: &Skeleton, motion: &crate::anim::Motion, stride: f32) -> crate::anim::Motion {
     use crate::footing::{pose, tracks};
     use crate::skeleton::{multiply, unit};
@@ -271,9 +351,12 @@ pub fn carried(made_for: &Skeleton, own: &Skeleton, motion: &crate::anim::Motion
             out
         }
         let moved: Vec<bool> = (0..own.bones.len()).map(|b| keyed.iter().any(|(k, keys)| *k == b && !keys.positions.is_empty())).collect();
+        // Every bone placed, then the arms and legs pointed as the clip's figure points them.
+        let mut placed: Vec<Transform> = (0..own.bones.len()).map(|b| place(b, own, made_for, &theirs, &them, &moved, stride, &mut world)).collect();
+        align_limbs(made_for, own, &them, &mut placed);
         for (slot, (b, keys)) in keyed.iter().enumerate() {
-            let at = place(*b, own, made_for, &theirs, &them, &moved, stride, &mut world);
-            let above = own.bones[*b].parent.map(|p| place(p as usize, own, made_for, &theirs, &them, &moved, stride, &mut world));
+            let at = placed[*b].clone();
+            let above = own.bones[*b].parent.map(|p| placed[p as usize].clone());
             if keys.rotations.iter().any(|x| x.0 == frame) {
                 let local = above.as_ref().map_or(at.rotation, |a| unit(multiply(conjugate(a.rotation), at.rotation)));
                 out.bones[slot].rotations.push((frame, local));
@@ -322,6 +405,66 @@ pub fn carried_overlay(made_for: &Skeleton, own: &Skeleton, motion: &crate::anim
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn arms_carried_to_a_figure_whose_arms_rest_otherwise_point_as_the_clip_points_them() {
+        use crate::skeleton::unit;
+        let at = |position: V3| Transform { rotation: [0.0, 0.0, 0.0, 1.0], position };
+        let figure = |right: [V3; 3]| {
+            let left = right.map(|p| [-p[0], p[1], p[2]]);
+            let bones: Vec<(String, Option<u32>, Transform)> = [
+                ("World", None, [0.0, 0.0, 0.0]),
+                ("Hips", Some(0), [0.0, 0.0, 1.0]),
+                ("Spine1", Some(1), [0.0, 0.0, 1.1]),
+                ("Spine3", Some(2), [0.0, 0.0, 1.4]),
+                ("Neck", Some(3), [0.0, 0.0, 1.5]),
+                ("RightArm", Some(3), right[0]),
+                ("RightForeArm", Some(5), right[1]),
+                ("RightHand", Some(6), right[2]),
+                ("LeftArm", Some(3), left[0]),
+                ("LeftForeArm", Some(8), left[1]),
+                ("LeftHand", Some(9), left[2]),
+            ]
+            .iter()
+            .map(|(n, p, w)| (n.to_string(), *p, at(*w)))
+            .collect();
+            Skeleton::from_world(&bones).unwrap()
+        };
+        // The clip's figure rests its arms straight out; the other hangs them down and back.
+        let human = figure([[0.2, 0.0, 1.4], [0.5, 0.0, 1.4], [0.8, 0.0, 1.4]]);
+        let other = figure([[0.2, 0.0, 1.4], [0.3, -0.2, 1.15], [0.35, -0.35, 0.9]]);
+        // The clip points the human's right arm down and forward.
+        let want = [0.0, 0.5, -0.866_025_4];
+        let from = [1.0, 0.0, 0.0];
+        let axis = [from[1] * want[2] - from[2] * want[1], from[2] * want[0] - from[0] * want[2], from[0] * want[1] - from[1] * want[0]];
+        let turn = unit([axis[0], axis[1], axis[2], 1.0 + from[0] * want[0] + from[1] * want[1] + from[2] * want[2]]);
+        // Clips key every limb bone; the forearm stays straight on the arm.
+        let motion = crate::anim::Motion {
+            name: "reach".into(),
+            fps: 30.0,
+            bones: vec![
+                crate::anim::BoneKeys { bone: human.bones[5].controller_id, rotations: vec![(0, turn)], positions: vec![] },
+                crate::anim::BoneKeys { bone: human.bones[6].controller_id, rotations: vec![(0, [0.0, 0.0, 0.0, 1.0])], positions: vec![] },
+                crate::anim::BoneKeys { bone: human.bones[8].controller_id, rotations: vec![(0, [0.0, 0.0, 0.0, 1.0])], positions: vec![] },
+                crate::anim::BoneKeys { bone: human.bones[9].controller_id, rotations: vec![(0, [0.0, 0.0, 0.0, 1.0])], positions: vec![] },
+            ],
+        };
+        let carried = carried(&human, &other, &motion, 1.0);
+        let world = crate::footing::pose(&other, &crate::footing::tracks(&other, &carried), 0.0);
+        let along = |a: usize, b: usize| {
+            let d = sub(world[b].position, world[a].position);
+            let l = length(d);
+            [d[0] / l, d[1] / l, d[2] / l]
+        };
+        // Upper arm and forearm both point as the human's (straight) arm does: forward, not back.
+        for (a, b) in [(5, 6), (6, 7)] {
+            let d = along(a, b);
+            assert!(d[0] * want[0] + d[1] * want[1] + d[2] * want[2] > 0.999, "bone {a} points {d:?}");
+        }
+        // The left arm, keyed at the human's rest, goes straight out to the side as the human's.
+        let l = along(8, 9);
+        assert!(l[0] < -0.999, "{l:?}");
+    }
 
     #[test]
     fn a_bone_the_mesh_was_bound_to_elsewhere_is_held_there() {

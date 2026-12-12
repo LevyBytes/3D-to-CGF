@@ -73,6 +73,8 @@ fn convert(
         texture_folder: texture_folder.filter(|c| !c.is_empty()),
         height: height.filter(|metres| *metres > 0.0 && metres.is_finite()),
         layers: None,
+        materials: Vec::new(),
+        body: None,
     };
     let c = threedimensionstocgf::report::convert(Path::new(&input), Path::new(&output_folder), &options).map_err(|e| e.to_string())?;
     Ok(Converted {

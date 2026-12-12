@@ -138,6 +138,34 @@ impl Skeleton {
         Ok(Self { bones: out, trailing_material: None })
     }
 
+    /// This skeleton with the bones of an attached one (a head's own skeleton, joined to the
+    /// body's where they share bone names, as the engine joins them) added after its own.
+    /// A bone whose name this skeleton has is this skeleton's; any other keeps its place
+    /// under its parent, which is found by name. Bones whose parent is nowhere are left out.
+    /// Returns the joined skeleton and the numbers of the bones added.
+    pub fn with_attached(&self, other: &Skeleton) -> (Skeleton, Vec<usize>) {
+        let mut out = self.clone();
+        let find = |s: &Skeleton, name: &str| s.bones.iter().position(|b| b.name.eq_ignore_ascii_case(name));
+        let mut added = Vec::new();
+        for bone in &other.bones {
+            if find(&out, &bone.name).is_some() {
+                continue;
+            }
+            let Some(parent) = bone.parent.and_then(|p| find(&out, &other.bones[p as usize].name)) else { continue };
+            let above = out.bones[parent].world;
+            out.bones.push(Bone {
+                name: bone.name.clone(),
+                controller_id: bone.controller_id,
+                limb_id: bone.limb_id,
+                parent: Some(parent as u32),
+                local: bone.local,
+                world: Transform { rotation: unit(multiply(above.rotation, bone.local.rotation)), position: { let r = rotate(above.rotation, bone.local.position); [above.position[0] + r[0], above.position[1] + r[1], above.position[2] + r[2]] } },
+            });
+            added.push(out.bones.len() - 1);
+        }
+        (out, added)
+    }
+
     /// How far each bone's stored parent-relative place is from the one worked out from the
     /// two world places: the largest difference in any position or rotation value.
     pub fn local_error(&self) -> f32 {

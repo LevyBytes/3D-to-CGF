@@ -143,7 +143,7 @@ pub fn inspect(path: &Path) -> io::Result<String> {
                     for (i, clip) in index.clips.iter().enumerate() {
                         let _ = writeln!(
                             out,
-                            "    clip {i}: {} frames at {} per second, {} bones, {}",
+                            "    clip {i}: frames 0 to {} at {} per second, {} bones, {}",
                             clip.end_frame, clip.fps, clip.controllers, clip.name
                         );
                     }
@@ -322,6 +322,9 @@ pub struct FitClips {
     /// A line on each own clip played back with its helper bones keyed by rule instead of
     /// by the clip: how far the mesh is from the clip as made.
     pub replayed: Vec<String>,
+    /// For clips carried from a skeleton of other anatomy (`made_for`): a line on how far
+    /// in front of the chest each hand is on average, on the clip's own figure and fitted.
+    pub arms: Vec<String>,
 }
 
 /// Play each of a skeleton's own clips back with its helper bones keyed by rule instead of
@@ -420,11 +423,11 @@ fn rig(skin: &Path, played_on: Option<&Path>, other_meshes: Option<&Path>) -> io
     let mut companion = skin.as_os_str().to_owned();
     companion.push("m");
     let companion = PathBuf::from(companion);
-    let geometry_file = Container::parse(&fs::read(&companion)?).map_err(|e| bad(&companion, e.to_string()))?;
+    let geometry_file = Container::parse(&fs::read(&companion).map_err(|e| bad(&companion, e.to_string()))?).map_err(|e| bad(&companion, e.to_string()))?;
     let chunk = geometry_file.find(chunk::GEOMETRY).ok_or_else(|| bad(&companion, "no geometry chunk".to_string()))?;
     let geometry = Geometry::parse(&chunk.data).map_err(|e| bad(&companion, e.to_string()))?;
     let mut mesh = Mesh::decode(&geometry).map_err(|e| bad(&companion, e.to_string()))?;
-    let main = Container::parse(&fs::read(skin)?).map_err(|e| bad(skin, e.to_string()))?;
+    let main = Container::parse(&fs::read(skin).map_err(|e| bad(skin, e.to_string()))?).map_err(|e| bad(skin, e.to_string()))?;
     if let Some(c) = main.find(chunk::NODE_MESH_COMBOS) {
         let tree = NodeTree::parse(&c.data).map_err(|e| bad(skin, e.to_string()))?;
         let matrices: Vec<[f32; 12]> = tree.nodes.iter().map(|n| n.node_to_world).collect();
@@ -493,13 +496,24 @@ fn own_motions(folder: &Path) -> io::Result<Vec<crate::glb::Motion>> {
 /// (`<name>_keys.dba`) holding each key pose as a clip of one frame. Bones that clips of
 /// the skeleton `made_for` do not key, and that skeleton's twist helpers, are keyed by the
 /// rules the skeleton's own clips show (see `follow`). Returns a line on each clip.
-pub fn author_clips(skin: &Path, script: &Path, out: &Path, made_for: &Path, played_on: Option<&Path>, other_meshes: Option<&Path>, own_clips: &Path) -> io::Result<Vec<String>> {
+pub fn author_clips(skin: &Path, script: &Path, out: &Path, made_for: &Path, played_on: Option<&Path>, other_meshes: Option<&Path>, own_clips: &Path, standalone: Option<&Path>, attached: Option<&Path>) -> io::Result<Vec<String>> {
     let bad = |m: String| io::Error::new(io::ErrorKind::InvalidData, format!("{}: {m}", script.display()));
     let (mesh, skeleton, held) = rig(skin, played_on, other_meshes)?;
+    // An attached skeleton (a head's, joined where the bone names meet) adds bones the
+    // script can key, such as the jaw.
+    let (skeleton, attached_bones) = match attached {
+        Some(path) => skeleton.with_attached(&read_skeleton(path)?),
+        None => (skeleton, Vec::new()),
+    };
     let original = read_skeleton(made_for)?;
+    let played = played_on.map(read_skeleton).transpose()?;
+    let locks_on = played.as_ref().unwrap_or(&original);
     let own = own_motions(own_clips)?;
     // A script keys the joints; everything that follows them is keyed by rule.
-    let real: Vec<bool> = skeleton.bones.iter().map(|b| original.bones.iter().any(|o| o.name.eq_ignore_ascii_case(&b.name)) && !b.name.contains("_sIk")).collect();
+    let mut real: Vec<bool> = skeleton.bones.iter().map(|b| original.bones.iter().any(|o| o.name.eq_ignore_ascii_case(&b.name)) && !b.name.contains("_sIk")).collect();
+    for &b in &attached_bones {
+        real[b] = true;
+    }
     let learned = crate::follow::learn(&skeleton, &real, &own);
     let mut skip = vec![false; skeleton.bones.len()];
     for rule in &learned.rules {
@@ -516,7 +530,9 @@ pub fn author_clips(skin: &Path, script: &Path, out: &Path, made_for: &Path, pla
                         motion.bones.push(keys.clone());
                     }
                 }
-                motion
+                // The feet-lock bones are on the skeleton file the clips play on, not in
+                // the mesh; keyed to the feet so the engine lets a foot leave the ground.
+                crate::footing::feet_locks(locks_on, &motion)
             })
             .collect()
     };
@@ -539,18 +555,652 @@ pub fn author_clips(skin: &Path, script: &Path, out: &Path, made_for: &Path, pla
         if folder.rsplit('/').next() == Some(name) { folder.to_string() } else { format!("{folder}/{name}") }
     };
     let script_folder = made.folder.trim_end_matches('/').trim_end_matches(&format!("/{stem}")).to_string();
-    let folder = under(&script_folder, &stem);
-    fs::write(out, crate::build::animation_file(&clips, &folder).map_err(|e| bad(e.to_string()))?)?;
+    let folder = if made.exact { made.folder.trim_end_matches('/').to_string() } else { under(&script_folder, &stem) };
+    match standalone {
+        // Each clip in a single-clip file at its own path under the data folder, which the
+        // engine plays from loose files once the header image has a record for it (see
+        // animation-image); a loose database it does not register.
+        Some(root) => {
+            let (_, index) = crate::anim::database(&clips, &folder).map_err(|e| bad(e.to_string()))?;
+            for (clip, entry) in clips.iter().zip(&index.clips) {
+                let path = root.join(&entry.name);
+                if let Some(parent) = path.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                fs::write(&path, crate::build::clip_file(clip).map_err(|e| bad(e.to_string()))?)?;
+            }
+        }
+        None => fs::write(out, crate::build::animation_file(&clips, &folder).map_err(|e| bad(e.to_string()))?)?,
+    }
     let keys = out.with_file_name(format!("{stem}_keys.dba"));
     fs::write(&keys, crate::build::animation_file(&stills, &under(&script_folder, &format!("{stem}_keys"))).map_err(|e| bad(e.to_string()))?)?;
-    let lines: Vec<String> = clips
-        .iter()
-        .map(|m| {
-            let last = m.bones.iter().flat_map(|b| b.rotations.iter().map(|k| k.0)).max().unwrap_or(0);
-            let low = crate::footing::lowest_point(&mesh, &skeleton, m).map_or(String::new(), |l| format!(", feet {:+.3} m from the ground at their lowest", l));
-            format!("{folder}/{}: {} frames at {} a second, {} bones{low}", m.name, last + 1, m.fps, m.bones.len())
-        })
-        .collect();
+    let mut lines = Vec::new();
+    // How the skeleton's own clips hold the wrists and ankles, to measure against.
+    let reference = crate::examine::reference(&skeleton, &own, 2000);
+    for (m, keys) in clips.iter().zip(&made.keys) {
+        let last = crate::examine::last_frame(m);
+        let low = crate::footing::lowest_point(&mesh, &skeleton, m).map_or(String::new(), |l| format!(", feet {:+.3} m from the ground at their lowest", l));
+        lines.push(format!("{folder}/{}: {} frames at {} a second, {} bones{low}", m.name, last + 1, m.fps, m.bones.len()));
+        // What a body cannot do, on every frame.
+        let frames = crate::examine::frames(&skeleton, m);
+        // Where things are on each key, for checking without the game (see also look).
+        for &k in keys {
+            if let Some(world) = frames.get(k as usize) {
+                lines.push(format!("  key {k}: {}", crate::examine::measure(&mesh, &skeleton, world, &crate::examine::skinned(&mesh, &skeleton, world))));
+            }
+        }
+        lines.extend(made.warnings.iter().filter(|(clip, _)| *clip == m.name).map(|(_, w)| format!("  warning: {w}")));
+        // The travel taken out of a clip made in place, for the scene to carry.
+        if let Some((_, travel)) = made.travel.iter().find(|(clip, _)| *clip == m.name) {
+            let file = out.with_file_name(format!("{stem}_{}_travel.txt", m.name));
+            let mut text = format!("# {}: where the figure travels over the ground on each frame, in metres from frame 0 (x right, y forward, z up); the clip is made in place\n", m.name);
+            for (f, t) in travel.iter().enumerate() {
+                text.push_str(&format!("{f} {:.4} {:.4} {:.4}\n", t[0], t[1], t[2]));
+            }
+            fs::write(&file, text)?;
+            let end = travel.last().copied().unwrap_or([0.0; 3]);
+            lines.push(format!("  made in place; travel {:.3} m right, {:.3} m forward by the last frame, written to {}", end[0], end[1], file.display()));
+        }
+        // Pictures of the keys the script asks for, framed alike, beside the output.
+        let wanted: Vec<usize> = made.pictures.iter().filter(|(clip, _)| *clip == m.name).map(|&(_, f)| f as usize).filter(|&f| f < frames.len()).collect();
+        if !wanted.is_empty() {
+            let triangles: Vec<[u32; 3]> = mesh.parts.iter().flat_map(|p| p.indices.chunks_exact(3).map(|t| [t[0], t[1], t[2]])).collect();
+            let posed: Vec<Vec<[f32; 3]>> = wanted.iter().map(|&f| crate::examine::skinned(&mesh, &skeleton, &frames[f])).collect();
+            let box_of = crate::still::Frame::around(posed.iter().flat_map(|p| triangles.iter().flatten().map(move |&i| &p[i as usize])));
+            for (&f, p) in wanted.iter().zip(&posed) {
+                let file = out.with_file_name(format!("{stem}_{}_frame{f:03}.png", m.name));
+                fs::write(&file, crate::png::encode(&crate::still::picture(p, &triangles, &box_of)))?;
+                lines.push(format!("  picture of frame {f}: {}", file.display()));
+            }
+        }
+        let read = crate::examine::joints(&skeleton, &frames, &reference, keys);
+        lines.extend(read.ranges.into_iter().map(|r| format!("  {r}")));
+        lines.extend(read.warnings.into_iter().map(|w| format!("  warning: {w}")));
+        let every: Vec<(u16, &[crate::skeleton::Transform])> = frames.iter().enumerate().map(|(f, w)| (f as u16, &w[..])).collect();
+        lines.extend(crate::examine::shape(&mesh, &skeleton, &every, &reference).into_iter().map(|w| format!("  warning: {w}")));
+        lines.extend(crate::examine::ground(&mesh, &skeleton, &frames, keys, 6).into_iter().map(|w| format!("  warning: {w}")));
+    }
+    Ok(lines)
+}
+
+/// Look at a clip on a skinned mesh without the game: for chosen frames (`frames` as
+/// `0,10,20`; five spread over the clip when not given), a line of measurements and a
+/// picture (front and side, with the ground) written under `out` as
+/// `<clip>_frame<n>.png`, then the clip's joint read-out (see `examine`). `clip` names the
+/// clip of a database (its first when not given); `own_clips`, the skeleton's own clips
+/// that wrists, reach and stretch are measured against.
+pub fn look(skin: &Path, animation: &Path, out: &Path, clip: Option<&str>, frames: Option<&str>, own_clips: Option<&Path>, played_on: Option<&Path>) -> io::Result<Vec<String>> {
+    let bad = |m: String| io::Error::new(io::ErrorKind::InvalidData, m);
+    let (mesh, skeleton, held) = rig(skin, played_on, None)?;
+    let motions = read_motions(animation)?;
+    let mut motion = match clip {
+        Some(name) => motions
+            .iter()
+            .find(|m| m.name.eq_ignore_ascii_case(name) || m.name.to_ascii_lowercase().ends_with(&format!("/{}.caf", name.to_ascii_lowercase())))
+            .ok_or_else(|| bad(format!("{} has no clip named {name}; it has {}", animation.display(), motions.iter().map(|m| m.name.as_str()).collect::<Vec<_>>().join(", "))))?
+            .clone(),
+        None => motions.first().ok_or_else(|| bad(format!("{} has no clips", animation.display())))?.clone(),
+    };
+    for keys in &held {
+        if !motion.bones.iter().any(|b| b.bone == keys.bone) {
+            motion.bones.push(keys.clone());
+        }
+    }
+    let all = crate::examine::frames(&skeleton, &motion);
+    let last = all.len().saturating_sub(1);
+    let chosen: Vec<usize> = match frames {
+        Some(list) => list
+            .split([',', ' '])
+            .filter(|w| !w.is_empty())
+            .map(|w| w.parse::<usize>().map_err(|_| bad(format!("{w} is not a frame number"))).and_then(|f| if f <= last { Ok(f) } else { Err(bad(format!("frame {f} is past the clip's last, {last}"))) }))
+            .collect::<io::Result<_>>()?,
+        None => {
+            let mut c: Vec<usize> = (0..5).map(|k| k * last / 4).collect();
+            c.dedup();
+            c
+        }
+    };
+    let triangles: Vec<[u32; 3]> = mesh.parts.iter().flat_map(|p| p.indices.chunks_exact(3).map(|t| [t[0], t[1], t[2]])).collect();
+    let posed: Vec<Vec<[f32; 3]>> = chosen.iter().map(|&f| crate::examine::skinned(&mesh, &skeleton, &all[f])).collect();
+    let used: Vec<usize> = {
+        let mut u: Vec<usize> = triangles.iter().flatten().map(|&i| i as usize).collect();
+        u.sort_unstable();
+        u.dedup();
+        u
+    };
+    let frame = crate::still::Frame::around(posed.iter().flat_map(|p| used.iter().map(move |&i| &p[i])));
+    fs::create_dir_all(out)?;
+    let stem: String = motion.name.rsplit('/').next().unwrap_or("clip").trim_end_matches(".caf").chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' }).collect();
+    let mut lines = vec![format!("{}: {} frames at {} a second, {} bones keyed", motion.name, last + 1, motion.fps, motion.bones.len())];
+    for (&f, p) in chosen.iter().zip(&posed) {
+        let file = out.join(format!("{stem}_frame{f:03}.png"));
+        fs::write(&file, crate::png::encode(&crate::still::picture(p, &triangles, &frame)))?;
+        lines.push(format!("frame {f}: {}; picture {}", crate::examine::measure(&mesh, &skeleton, &all[f], p), file.display()));
+    }
+    let reference = match own_clips {
+        Some(folder) => crate::examine::reference(&skeleton, &own_motions(folder)?, 2000),
+        None => Vec::new(),
+    };
+    let read = crate::examine::joints(&skeleton, &all, &reference, &[]);
+    lines.extend(read.ranges.into_iter().map(|r| format!("  {r}")));
+    lines.extend(read.warnings.into_iter().map(|w| format!("  warning: {w}")));
+    let every: Vec<(u16, &[crate::skeleton::Transform])> = all.iter().enumerate().map(|(f, w)| (f as u16, &w[..])).collect();
+    lines.extend(crate::examine::shape(&mesh, &skeleton, &every, &reference).into_iter().map(|w| format!("  warning: {w}")));
+    lines.extend(crate::examine::ground(&mesh, &skeleton, &all, &[], 6).into_iter().map(|w| format!("  warning: {w}")));
+    Ok(lines)
+}
+
+/// The sub-materials of a material file, in order: its `SubMaterials` list, or the file's
+/// own material when it has none.
+fn sub_materials(tree: &crate::xmlb::Element) -> Vec<&crate::xmlb::Element> {
+    match tree.children.iter().find(|c| c.tag.eq_ignore_ascii_case("SubMaterials")) {
+        Some(list) => list.children.iter().collect(),
+        None => vec![tree],
+    }
+}
+
+/// A skinned mesh read for its parts, the material file's name as the mesh gives it, and
+/// the material file when it is found beside the mesh or under a folder above it.
+fn read_parts_skin(skin: &Path) -> io::Result<(crate::parts::Skin, String, Option<(PathBuf, crate::xmlb::Element)>)> {
+    let bad = |path: &Path, m: String| io::Error::new(io::ErrorKind::InvalidData, format!("{}: {m}", path.display()));
+    let mut companion = skin.as_os_str().to_owned();
+    companion.push("m");
+    let companion = PathBuf::from(companion);
+    let geometry_file = Container::parse(&fs::read(&companion).map_err(|e| bad(&companion, e.to_string()))?).map_err(|e| bad(&companion, e.to_string()))?;
+    let chunk_data = geometry_file.find(chunk::GEOMETRY).ok_or_else(|| bad(&companion, "no geometry chunk".to_string()))?;
+    let geometry = Geometry::parse(&chunk_data.data).map_err(|e| bad(&companion, e.to_string()))?;
+    let mut mesh = Mesh::decode(&geometry).map_err(|e| bad(&companion, e.to_string()))?;
+    let main = Container::parse(&fs::read(skin).map_err(|e| bad(skin, e.to_string()))?).map_err(|e| bad(skin, e.to_string()))?;
+    if let Some(c) = main.find(chunk::NODE_MESH_COMBOS) {
+        let tree = NodeTree::parse(&c.data).map_err(|e| bad(skin, e.to_string()))?;
+        let matrices: Vec<[f32; 12]> = tree.nodes.iter().map(|n| n.node_to_world).collect();
+        mesh.bake_nodes(&matrices);
+    }
+    let bones = main.find(chunk::COMPILED_BONES).ok_or_else(|| bad(skin, "no bones chunk: not a skinned mesh".to_string()))?;
+    let skeleton = Skeleton::parse(&bones.data).map_err(|e| bad(skin, e.to_string()))?;
+    let named = main.find(chunk::MATERIAL_NAME).and_then(|c| MaterialName::parse(&c.data).ok()).map(|m| m.name).unwrap_or_default();
+    let found = stored_materials(skin, &main);
+    let materials = found.as_ref().map(|(_, tree)| sub_materials(tree).iter().map(|m| m.attribute("Name").unwrap_or("").to_string()).collect()).unwrap_or_default();
+    Ok((crate::parts::Skin { mesh, skeleton, materials }, named, found))
+}
+
+/// Put a posed static mesh (a statue: `.glb` or `.obj`) on a skeleton, as a plan says, and
+/// write it as a skinned `.glb` for `convert`. The plan's lines:
+///
+/// - `skeleton <file.chr>`: the skeleton to put it on;
+/// - `match <material> with <mesh.skin> [<its material>]`: a part of the statue made from
+///   that skinned mesh vertex for vertex, matched by texture coordinates.
+///
+/// The matched parts give each bone's posed place (see `rig`). A matched vertex takes its
+/// skinned mesh's weights; any other the blend of the six nearest matched vertices, then
+/// smoothed along the mesh. Every vertex is carried back to the skeleton's rest through its
+/// bones; a matched vertex whose bones rest where the skeleton has them takes its skinned
+/// mesh's own place.
+pub fn rig_statue(input: &Path, plan: &Path, out: &Path) -> io::Result<Vec<String>> {
+    use crate::rig;
+    use std::collections::HashMap;
+    let bad = |m: String| io::Error::new(io::ErrorKind::InvalidData, format!("{}: {m}", plan.display()));
+    let folder = plan.parent().unwrap_or(Path::new("."));
+    let (model, _) = read_model(input, None)?;
+    let statue = &model.mesh;
+    let mut skeleton_path = None;
+    let mut matches: Vec<(u16, PathBuf, Option<String>)> = Vec::new();
+    for (number, line) in fs::read_to_string(plan)?.lines().enumerate() {
+        let at = |m: String| bad(format!("line {}: {m}", number + 1));
+        let words = plan_words(line);
+        if words.is_empty() || words[0].starts_with('#') {
+            continue;
+        }
+        match words[0].to_ascii_lowercase().as_str() {
+            "skeleton" => skeleton_path = Some(folder.join(words.get(1).ok_or_else(|| at("skeleton needs a file".to_string()))?)),
+            "match" => {
+                let with = words.iter().position(|w| w.eq_ignore_ascii_case("with")).ok_or_else(|| at("match needs with <mesh.skin>".to_string()))?;
+                let name = words[1..with].join(" ");
+                let material = model
+                    .materials
+                    .iter()
+                    .position(|m| m.eq_ignore_ascii_case(&name))
+                    .or_else(|| name.parse::<usize>().ok().filter(|&n| n < model.materials.len()))
+                    .ok_or_else(|| at(format!("the model has no material {name}; it has {}", model.materials.join(", "))))?;
+                let file = folder.join(words.get(with + 1).ok_or_else(|| at("match needs with <mesh.skin>".to_string()))?);
+                let theirs = (words.len() > with + 2).then(|| words[with + 2..].join(" "));
+                matches.push((material as u16, file, theirs));
+            }
+            other => return Err(at(format!("unknown word {other}"))),
+        }
+    }
+    let skeleton_path = skeleton_path.ok_or_else(|| bad("a skeleton line names the skeleton to put the mesh on".to_string()))?;
+    let target = read_skeleton(&skeleton_path)?;
+    let find = |name: &str| target.bones.iter().position(|b| b.name.eq_ignore_ascii_case(name));
+    let mut lines = Vec::new();
+    // Each matched statue vertex: its bones on the target, with weight and its place in each
+    // bone's frame at its skinned mesh's rest, and whether those bones rest as the target's do.
+    let mut matched: HashMap<usize, (Vec<(usize, f32, [f32; 3])>, [f32; 3], [f32; 3], bool)> = HashMap::new();
+    for (material, file, theirs) in &matches {
+        let skin = read_skin(file)?;
+        let their_materials: Vec<u16> = match theirs {
+            None => Vec::new(),
+            Some(n) => vec![skin
+                .materials
+                .iter()
+                .position(|m| m.eq_ignore_ascii_case(n))
+                .or_else(|| n.parse::<usize>().ok())
+                .ok_or_else(|| bad(format!("{} has no material {n}", file.display())))? as u16],
+        };
+        let found = rig::uv_match(statue, &rig::triangles_of(statue, &[*material]), &skin.mesh, &rig::triangles_of(&skin.mesh, &their_materials));
+        let name = &model.materials[*material as usize];
+        let e = found.edge_change;
+        let head = format!("{name} with {}: matched {} of {} vertices ({} triangles share their texture coordinates), edges differ by {:.4} m median, {:.4} m at 99%, {:.4} m most", file.display(), found.pairs.len(), found.vertices, found.shared, e[0], e[1], e[2]);
+        if (found.pairs.len() as f32) < 0.95 * found.vertices as f32 {
+            lines.push(format!("{head}: too few to use"));
+            continue;
+        }
+        lines.push(head);
+        // The skinned mesh's bones on the target: by name, or the nearest bone above that is.
+        let onto: Vec<Option<usize>> = (0..skin.skeleton.bones.len())
+            .map(|mut b| loop {
+                if let Some(t) = find(&skin.skeleton.bones[b].name) {
+                    return Some(t);
+                }
+                match skin.skeleton.bones[b].parent {
+                    Some(p) => b = p as usize,
+                    None => return None,
+                }
+            })
+            .collect();
+        let rests_alike = |b: usize, t: usize| {
+            let (x, y) = (skin.skeleton.bones[b].world, target.bones[t].world);
+            let d = [0, 1, 2].map(|k| x.position[k] - y.position[k]);
+            let dot = (0..4).map(|k| x.rotation[k] * y.rotation[k]).sum::<f32>().abs();
+            (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt() < 0.001 && dot > 0.9999
+        };
+        for (&a, &b) in &found.pairs {
+            let (Some(j), Some(w)) = (skin.mesh.joints.get(b), skin.mesh.weights.get(b)) else { continue };
+            let mut on: Vec<(usize, f32, [f32; 3])> = Vec::new();
+            let mut alike = true;
+            for k in (0..8).filter(|&k| w[k] > 0) {
+                let rb = j[k] as usize;
+                let Some(Some(t)) = onto.get(rb) else { continue };
+                let source = if target.bones[*t].name.eq_ignore_ascii_case(&skin.skeleton.bones[rb].name) { rb } else { skin.skeleton.bones.iter().position(|x| x.name.eq_ignore_ascii_case(&target.bones[*t].name)).unwrap_or(rb) };
+                alike &= rests_alike(source, *t);
+                let place = rig::local(&skin.skeleton.bones[source].world, skin.mesh.positions[b]);
+                match on.iter_mut().find(|x| x.0 == *t) {
+                    Some(x) => x.1 += w[k] as f32 / 255.0,
+                    None => on.push((*t, w[k] as f32 / 255.0, place)),
+                }
+            }
+            if !on.is_empty() {
+                let normal = skin.mesh.normals.get(b).copied().unwrap_or([0.0, 0.0, 1.0]);
+                matched.insert(a, (on, skin.mesh.positions[b], normal, alike));
+            }
+        }
+    }
+    if matched.is_empty() {
+        return Err(bad("no part was matched well enough to solve the pose from".to_string()));
+    }
+    let mut keys: Vec<usize> = matched.keys().copied().collect();
+    keys.sort_unstable();
+    let samples: Vec<rig::Sample> = keys.iter().map(|&a| rig::Sample { posed: statue.positions[a], on: matched[&a].0.clone() }).collect();
+    let mut g = rig::solve(target.bones.len(), &samples, 6);
+    let solved = g.iter().filter(|x| x.is_some()).count();
+    let r = rig::residual(&samples, &g);
+    lines.push(format!("solved {solved} bones from {} matched vertices; they land {:.4} m from the statue median, {:.4} m at 99%, {:.4} m most", samples.len(), r[0], r[1], r[2]));
+    let (filled, dropped) = rig::fill(&target, &mut g);
+    lines.push(format!("{filled} bones keep their rest place under their parent: those too few matched vertices hang on{}", if dropped.is_empty() { String::new() } else { format!(", and {} whose fit pulled their joint off its parent's ({})", dropped.len(), dropped.join(", ")) }));
+
+    // Weights: matched vertices their own; the rest from the nearest matched ones, smoothed.
+    let count = statue.positions.len();
+    let mut shares: Vec<Vec<(usize, f32)>> = vec![Vec::new(); count];
+    for (&a, (on, _, _, _)) in &matched {
+        shares[a] = on.iter().map(|x| (x.0, x.1)).collect();
+    }
+    let points: Vec<[f32; 3]> = keys.iter().map(|&a| statue.positions[a]).collect();
+    let near = rig::Near::new(&points, 0.03);
+    let mut free = Vec::new();
+    let used: std::collections::HashSet<usize> = statue.parts.iter().flat_map(|p| p.indices.iter().map(|&i| i as usize)).collect();
+    for v in 0..count {
+        if matched.contains_key(&v) || !used.contains(&v) {
+            continue;
+        }
+        free.push(v);
+        let mut blend: Vec<(usize, f32)> = Vec::new();
+        for i in near.nearest(statue.positions[v], 6) {
+            let d = {
+                let (p, q) = (points[i], statue.positions[v]);
+                ((p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2) + (p[2] - q[2]).powi(2)).sqrt()
+            };
+            let w = 1.0 / (d + 0.005);
+            for &(b, s) in &shares[keys[i]] {
+                match blend.iter_mut().find(|x| x.0 == b) {
+                    Some(x) => x.1 += s * w,
+                    None => blend.push((b, s * w)),
+                }
+            }
+        }
+        shares[v] = blend;
+    }
+    let mut next: HashMap<usize, Vec<usize>> = HashMap::new();
+    for p in &statue.parts {
+        for t in p.indices.chunks_exact(3) {
+            for &a in t {
+                next.entry(a as usize).or_default().extend(t.iter().map(|&b| b as usize).filter(|&b| b != a as usize));
+            }
+        }
+    }
+    for _ in 0..4 {
+        let before = shares.clone();
+        for &v in &free {
+            let mut blend: Vec<(usize, f32)> = Vec::new();
+            let around = next.get(&v).map(Vec::as_slice).unwrap_or(&[]);
+            for &n in std::iter::once(&v).chain(around) {
+                let total: f32 = before[n].iter().map(|x| x.1).sum::<f32>().max(1e-9);
+                for &(b, s) in &before[n] {
+                    match blend.iter_mut().find(|x| x.0 == b) {
+                        Some(x) => x.1 += s / total,
+                        None => blend.push((b, s / total)),
+                    }
+                }
+            }
+            shares[v] = blend;
+        }
+    }
+
+    // Back to rest.
+    let mut mesh = statue.clone();
+    mesh.joints = vec![[0; 8]; count];
+    mesh.weights = vec![[255, 0, 0, 0, 0, 0, 0, 0]; count];
+    mesh.tangents.clear();
+    mesh.bitangents.clear();
+    let mut exact = 0;
+    let mut failed = 0;
+    for v in 0..count {
+        let total: f32 = shares[v].iter().map(|x| x.1).sum();
+        if total <= 0.0 {
+            continue;
+        }
+        let on: Vec<(usize, f32)> = shares[v].iter().map(|x| (x.0, x.1 / total)).collect();
+        (mesh.joints[v], mesh.weights[v]) = rig::packed(&on);
+        let normal = statue.normals.get(v).copied().unwrap_or([0.0, 0.0, 1.0]);
+        match matched.get(&v) {
+            Some((_, own, own_normal, true)) => {
+                mesh.positions[v] = *own;
+                if let Some(n) = mesh.normals.get_mut(v) {
+                    *n = *own_normal;
+                }
+                exact += 1;
+            }
+            _ => match rig::unpose(&target, &g, &on, statue.positions[v], normal) {
+                Some((p, n)) => {
+                    mesh.positions[v] = p;
+                    if let Some(x) = mesh.normals.get_mut(v) {
+                        *x = n;
+                    }
+                }
+                None => failed += 1,
+            },
+        }
+    }
+    lines.push(format!(
+        "{} vertices: {} matched ({exact} at their skinned mesh's own rest place), {} weighted from the nearest matched ones and carried back to rest{}",
+        used.len(),
+        matched.len(),
+        free.len(),
+        if failed > 0 { format!("; {failed} could not be carried back and stay where the statue has them") } else { String::new() }
+    ));
+    let mut images = model.images.clone();
+    images.resize(model.materials.len(), crate::mesh::Images::default());
+    for (image, name) in images.iter_mut().zip(&model.materials) {
+        image.name = Some(name.clone());
+    }
+    let stem = out.file_stem().and_then(|s| s.to_str()).unwrap_or("rigged");
+    let glb = crate::glb::to_glb(&mesh, Some(&target), stem, &images, &[]);
+    if let Some(parent) = out.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(out, &glb)?;
+    lines.push(format!("wrote {}: {} bones; convert it to a skinned mesh", out.display(), target.bones.len()));
+    Ok(lines)
+}
+
+/// A skinned mesh (`.skin` with its `.skinm`): its mesh, its own bones and its sub-material
+/// names when its material file is found.
+pub fn read_skin(skin: &Path) -> io::Result<crate::parts::Skin> {
+    Ok(read_parts_skin(skin)?.0)
+}
+
+/// A line on a skinned mesh's sub-materials and its largest connected pieces, for
+/// choosing parts (see `parts`).
+pub fn list_parts(skin: &Path) -> io::Result<Vec<String>> {
+    let (read, named, found) = read_parts_skin(skin)?;
+    let triangles: usize = read.mesh.parts.iter().map(|p| p.indices.len() / 3).sum();
+    let material = match &found {
+        Some((path, _)) => format!("material file {named} (read from {})", path.display()),
+        None => format!("material file {named} (not found, so sub-materials are known by number only)"),
+    };
+    let mut lines = vec![format!("{}: {} vertices, {triangles} triangles, {} bones, {material}", skin.display(), read.mesh.positions.len(), read.skeleton.bones.len())];
+    lines.extend(crate::parts::list(&read, 20));
+    Ok(lines)
+}
+
+/// Split a plan line into words; a word in double quotes may hold spaces.
+fn plan_words(line: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut chars = line.chars().peekable();
+    while let Some(&c) = chars.peek() {
+        if c.is_whitespace() {
+            chars.next();
+        } else if c == '"' {
+            chars.next();
+            words.push(chars.by_ref().take_while(|&c| c != '"').collect());
+        } else {
+            let mut word = String::new();
+            while let Some(&c) = chars.peek() {
+                if c.is_whitespace() {
+                    break;
+                }
+                word.push(c);
+                chars.next();
+            }
+            words.push(word);
+        }
+    }
+    words
+}
+
+/// Take parts away from a skinned mesh, add parts of other skinned meshes, or swap one for
+/// the other, as a plan file says, and write the result as `out` (with its `.skinm`, and a
+/// material file beside it when sub-materials were added). See `parts` for the choices.
+///
+/// ```text
+/// material <file.mtl>                         the mesh's material file, when it is not found
+/// prune <choice>                              take the chosen triangles away
+/// add <other.skin> [<choice>] [in place]      add the chosen part of another mesh (all of it
+///                                             when no choice is given)
+/// swap <choice> with <other.skin> [<choice>] [in place]   prune, then add
+/// ```
+///
+/// An added part is carried from where its own skeleton holds its bones to where this
+/// mesh's skeleton holds them, unless `in place` is given. Paths are taken from the plan's
+/// folder. Lines starting with `#` are notes.
+pub fn edit_parts(skin: &Path, plan: &Path, out: &Path) -> io::Result<Vec<String>> {
+    let bad = |m: String| io::Error::new(io::ErrorKind::InvalidData, format!("{}: {m}", plan.display()));
+    let folder = plan.parent().unwrap_or(Path::new("."));
+    let (mut to, named, mut found) = read_parts_skin(skin)?;
+    let mut lines = Vec::new();
+    let mut others: Vec<(PathBuf, crate::parts::Skin, Option<(PathBuf, crate::xmlb::Element)>)> = Vec::new();
+    // Sub-materials to add to the material file: the element each came from.
+    let mut new_materials: Vec<crate::xmlb::Element> = Vec::new();
+    let mut added_bones: Vec<String> = Vec::new();
+    let mut skeleton_file: Option<PathBuf> = None;
+    for (number, line) in fs::read_to_string(plan)?.lines().enumerate() {
+        let at = |m: String| bad(format!("line {}: {m}", number + 1));
+        let words = plan_words(line);
+        if words.is_empty() || words[0].starts_with('#') {
+            continue;
+        }
+        let w: Vec<&str> = words.iter().map(String::as_str).collect();
+        let prune = |to: &mut crate::parts::Skin, choice: &[&str], lines: &mut Vec<String>| -> io::Result<()> {
+            let select = crate::parts::parse_select(choice).map_err(at)?;
+            let chosen = crate::parts::choose(to, &select).map_err(at)?;
+            let gone = crate::parts::prune(&mut to.mesh, &chosen);
+            if gone == 0 {
+                return Err(at(format!("{} matches nothing", choice.join(" "))));
+            }
+            lines.push(format!("pruned {gone} triangles: {}", choice.join(" ")));
+            Ok(())
+        };
+        let (add_at, prune_choice): (usize, Option<&[&str]>) = match w[0].to_ascii_lowercase().as_str() {
+            "material" => {
+                let path = folder.join(w.get(1).ok_or_else(|| at("material needs a file".to_string()))?);
+                let tree = crate::xmlb::parse_any(&fs::read(&path)?).map_err(|e| at(format!("{}: {e}", path.display())))?;
+                to.materials = sub_materials(&tree).iter().map(|m| m.attribute("Name").unwrap_or("").to_string()).collect();
+                found = Some((path, tree));
+                continue;
+            }
+            "prune" => {
+                prune(&mut to, &w[1..], &mut lines)?;
+                continue;
+            }
+            "skeleton" => {
+                skeleton_file = Some(folder.join(w.get(1).ok_or_else(|| at("skeleton needs a file".to_string()))?));
+                continue;
+            }
+            "chain" => {
+                let on = w.iter().position(|x| x.eq_ignore_ascii_case("on")).ok_or_else(|| at("chain needs on <bone>".to_string()))?;
+                let bone_name = w.get(on + 1).ok_or_else(|| at("chain needs on <bone>".to_string()))?;
+                let bone = to.skeleton.bones.iter().position(|b| b.name.eq_ignore_ascii_case(bone_name)).ok_or_else(|| at(format!("the skeleton has no bone {bone_name}")))?;
+                let (mut count, mut prefix) = (12usize, "Strand".to_string());
+                let mut k = on + 2;
+                while k < w.len() {
+                    match (w[k].to_ascii_lowercase().as_str(), w.get(k + 1)) {
+                        ("bones", Some(n)) => count = n.parse().map_err(|_| at(format!("bones takes a number, not {n}")))?,
+                        ("name", Some(n)) => prefix = n.to_string(),
+                        (other, _) => return Err(at(format!("unknown word {other} after the bone; bones <n> and name <prefix> may follow"))),
+                    }
+                    k += 2;
+                }
+                let select = crate::parts::parse_select(&w[1..on]).map_err(at)?;
+                let chosen = crate::parts::choose(&to, &select).map_err(at)?;
+                let made = crate::parts::chains(&mut to, &chosen, bone, count, &prefix).map_err(at)?;
+                for chain in &made {
+                    let (short, long) = chain.lengths.iter().fold((f32::MAX, 0.0f32), |(a, b), &l| (a.min(l), b.max(l)));
+                    lines.push(format!(
+                        "chain {} to {} on {bone_name}: {} bones of {short:.3} to {long:.3} m ({:.3} m in all), {} vertices{}",
+                        chain.bones[0],
+                        chain.bones[chain.bones.len() - 1],
+                        chain.bones.len(),
+                        chain.lengths.iter().sum::<f32>(),
+                        chain.vertices,
+                        if chain.beads > 0 { format!(", {} beads", chain.beads) } else { String::new() }
+                    ));
+                    added_bones.extend(chain.bones.iter().cloned());
+                }
+                continue;
+            }
+            "add" => (1, None),
+            "swap" => {
+                let with = w.iter().position(|x| x.eq_ignore_ascii_case("with")).ok_or_else(|| at("swap needs with <other.skin>".to_string()))?;
+                (with + 1, Some(&w[1..with]))
+            }
+            other => return Err(at(format!("unknown word {other}"))),
+        };
+        if let Some(choice) = prune_choice {
+            prune(&mut to, choice, &mut lines)?;
+        }
+        let file = folder.join(w.get(add_at).ok_or_else(|| at("a mesh file is missing".to_string()))?);
+        let mut rest = &w[add_at + 1..];
+        let in_place = rest.len() >= 2 && rest[rest.len() - 2].eq_ignore_ascii_case("in") && rest[rest.len() - 1].eq_ignore_ascii_case("place");
+        if in_place {
+            rest = &rest[..rest.len() - 2];
+        }
+        if !others.iter().any(|(p, _, _)| p == &file) {
+            let (skin, _, found) = read_parts_skin(&file)?;
+            others.push((file.clone(), skin, found));
+        }
+        let (_, from, from_found) = others.iter().find(|(p, _, _)| p == &file).expect("just read");
+        let select = if rest.is_empty() { vec![crate::parts::Select::All] } else { crate::parts::parse_select(rest).map_err(at)? };
+        let chosen = crate::parts::choose(from, &select).map_err(at)?;
+        let part = crate::parts::take(&from.mesh, &chosen);
+        if part.parts.is_empty() {
+            return Err(at(format!("nothing of {} matches {}", file.display(), rest.join(" "))));
+        }
+        // Where this mesh's triangles already have corners, to see a part added twice.
+        let key = |v: [f32; 3]| v.map(|c| (c * 1e5).round() as i64);
+        let taken: std::collections::HashSet<[i64; 3]> = to.mesh.parts.iter().flat_map(|p| p.indices.iter()).map(|&i| key(to.mesh.positions[i as usize])).collect();
+        let first = to.mesh.positions.len();
+        let done = crate::parts::add(&mut to, from, &part, !in_place).map_err(at)?;
+        let twice = to.mesh.positions[first..].iter().filter(|&&v| taken.contains(&key(v))).count();
+        for (name, number) in &done.materials {
+            let element = from_found.as_ref().and_then(|(_, tree)| sub_materials(tree).get(*number as usize).map(|e| (*e).clone()));
+            new_materials.push(element.ok_or_else(|| at(format!("the sub-material {name} of {} is not in a material file found for it", file.display())))?);
+        }
+        added_bones.extend(done.bones.iter().cloned());
+        let moved = if in_place { "kept in place".to_string() } else { format!("moved up to {:.3} m onto this skeleton", done.moved) };
+        let materials = if done.materials.is_empty() { String::new() } else { format!(", sub-materials added: {}", done.materials.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>().join(", ")) };
+        let bones = if done.bones.is_empty() { String::new() } else { format!(", bones added: {}", done.bones.join(", ")) };
+        lines.push(format!("added {} vertices, {} triangles of {} ({}), {moved}{materials}{bones}", done.vertices, done.triangles, file.display(), if rest.is_empty() { "all".to_string() } else { rest.join(" ") }));
+        if twice * 2 > done.vertices {
+            lines.push(format!("warning: {twice} of the {} added vertices sit where the mesh already has corners; the part may now be there twice (a bone choice takes the bones under it too)", done.vertices));
+        }
+    }
+    // The material file: unchanged, or a copy with the added sub-materials after the others,
+    // named after the output.
+    let stem = out.file_stem().and_then(|s| s.to_str()).unwrap_or("parts").to_string();
+    let material = if new_materials.is_empty() {
+        named.clone()
+    } else {
+        let (_, tree) = found.as_ref().ok_or_else(|| bad(format!("the material file {named} of {} was not found; name it with a material line", skin.display())))?;
+        let mut tree = tree.clone();
+        match tree.children.iter_mut().find(|c| c.tag.eq_ignore_ascii_case("SubMaterials")) {
+            Some(list) => list.children.extend(new_materials),
+            None => return Err(bad(format!("the material file {named} has no sub-material list to add to"))),
+        }
+        let path = out.with_extension("mtl");
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(&path, crate::xmlb::write(&tree))?;
+        lines.push(format!("wrote {} with {} sub-materials", path.display(), to.materials.len()));
+        match named.rsplit_once(['/', '\\']) {
+            Some((dir, _)) => format!("{dir}/{stem}"),
+            None => stem.clone(),
+        }
+    };
+    let files = crate::build::skin_files(&to.mesh, &to.skeleton, &material).map_err(|e| bad(e.to_string()))?;
+    if let Some(parent) = out.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let mut companion = out.as_os_str().to_owned();
+    companion.push("m");
+    fs::write(out, &files.main)?;
+    fs::write(PathBuf::from(&companion), &files.companion)?;
+    let triangles: usize = to.mesh.parts.iter().map(|p| p.indices.len() / 3).sum();
+    lines.push(format!("wrote {} and its .skinm: {triangles} triangles, {} bones, material {material}", out.display(), to.skeleton.bones.len()));
+    // A copy of the character's skeleton file with the bones the mesh gained, under their
+    // parents by name; its other chunks are carried as they are.
+    if let Some(file) = &skeleton_file {
+        let mut whole = read_skeleton(file)?;
+        let before = whole.bones.len();
+        let names: Vec<&str> = to.skeleton.bones.iter().map(|b| b.name.as_str()).collect();
+        crate::parts::take_bones(&mut whole, &to.skeleton, &names);
+        let mut container = Container::parse(&fs::read(file)?).map_err(|e| bad(format!("{}: {e}", file.display())))?;
+        for c in container.chunks.iter_mut().filter(|c| c.kind == chunk::COMPILED_BONES) {
+            c.data = whole.write();
+        }
+        let path = out.with_file_name(format!("{stem}_skeleton.chr"));
+        fs::write(&path, container.write())?;
+        if read_skeleton(&path)?.bones != whole.bones {
+            return Err(bad(format!("{}: the skeleton does not read back the same", path.display())));
+        }
+        lines.push(format!("wrote {}: {} bones, {} of them added", path.display(), whole.bones.len(), whole.bones.len() - before));
+        added_bones.clear();
+    }
+    if !added_bones.is_empty() {
+        lines.push(format!(
+            "note: the mesh now hangs on bones its own skeleton lacked ({}); clips move them only where the character gives the game those bones too, as a head's skeleton does when the character definition joins it",
+            added_bones.join(", ")
+        ));
+    }
     Ok(lines)
 }
 
@@ -654,6 +1304,17 @@ pub fn fit_clips(skin: &Path, animation: &Path, out: &Path, scale: Option<f32>, 
                     }
                 }
             }
+            // Where the hands are against the chest, as made and as carried.
+            if let (true, false, Some(original)) = (turned, overlay, &original) {
+                let mean = |s: &Skeleton, m: &crate::glb::Motion| -> Option<[f32; 2]> {
+                    let frames = crate::examine::frames(s, m);
+                    let all: Vec<[f32; 2]> = frames.iter().filter_map(|w| crate::examine::hands_ahead(s, w)).collect();
+                    (!all.is_empty()).then(|| [0, 1].map(|k| all.iter().map(|a| a[k]).sum::<f32>() / all.len() as f32))
+                };
+                if let (Some(made), Some(now)) = (mean(original, &as_made), mean(&skeleton, &motion)) {
+                    result.arms.push(format!("{name}: hands {:+.3} {:+.3} m in front of the chest as made, {:+.3} {:+.3} fitted", made[0], made[1], now[0], now[1]));
+                }
+            }
             let mut fit = if overlay { crate::footing::Fitted { motion: motion.clone(), before: None, raised: 0, level: true } } else {
                 let made_for = original.as_ref().map(|skeleton| crate::footing::MadeFor { skeleton, motion: &as_made, stride });
                 crate::footing::fit_to(&mesh, &skeleton, &motion, made_for.as_ref())
@@ -690,6 +1351,13 @@ pub fn fit_clips(skin: &Path, animation: &Path, out: &Path, scale: Option<f32>, 
                 if after < -0.001 {
                     result.left.push((motion.name.clone(), before, after));
                 }
+            }
+            // The feet-lock bones follow the fitted feet (see footing::feet_locks), on the
+            // skeleton that has them: the one the clips play on, or the one they were made for.
+            if !overlay {
+                let has_locks = |s: &Skeleton| s.bones.iter().any(|b| b.name.eq_ignore_ascii_case("RightFoot_IKLock"));
+                let locks_on = if has_locks(&skeleton) { &skeleton } else { original.as_ref().filter(|o| has_locks(o)).unwrap_or(&skeleton) };
+                fit.motion = crate::footing::feet_locks(locks_on, &fit.motion);
             }
             if let Some(scale) = scale {
                 for key in fit.motion.bones.iter_mut().flat_map(|b| &mut b.positions) {
@@ -834,11 +1502,11 @@ pub fn reshape(source: &Path, target: &Path, mapping: &Path, out_dir: &Path, nam
         let mut companion = skin.as_os_str().to_owned();
         companion.push("m");
         let companion = PathBuf::from(companion);
-        let geometry_file = Container::parse(&fs::read(&companion)?).map_err(|e| bad(&companion, e.to_string()))?;
+        let geometry_file = Container::parse(&fs::read(&companion).map_err(|e| bad(&companion, e.to_string()))?).map_err(|e| bad(&companion, e.to_string()))?;
         let chunk = geometry_file.find(chunk::GEOMETRY).ok_or_else(|| bad(&companion, "no geometry chunk".to_string()))?;
         let geometry = Geometry::parse(&chunk.data).map_err(|e| bad(&companion, e.to_string()))?;
         let mut mesh = Mesh::decode(&geometry).map_err(|e| bad(&companion, e.to_string()))?;
-        let main = Container::parse(&fs::read(skin)?).map_err(|e| bad(skin, e.to_string()))?;
+        let main = Container::parse(&fs::read(skin).map_err(|e| bad(skin, e.to_string()))?).map_err(|e| bad(skin, e.to_string()))?;
         if let Some(c) = main.find(chunk::NODE_MESH_COMBOS) {
             let tree = NodeTree::parse(&c.data).map_err(|e| bad(skin, e.to_string()))?;
             let matrices: Vec<[f32; 12]> = tree.nodes.iter().map(|n| n.node_to_world).collect();
@@ -1297,7 +1965,7 @@ fn stored_materials(main: &Path, file: &Container) -> Option<(PathBuf, crate::xm
         candidates.extend(main.ancestors().skip(1).map(|a| a.join(&relative)));
     }
     candidates.into_iter().find_map(|path| {
-        let tree = crate::xmlb::parse(&fs::read(&path).ok()?).ok()?;
+        let tree = crate::xmlb::parse_any(&fs::read(&path).ok()?).ok()?;
         Some((path, tree))
     })
 }
@@ -1390,6 +2058,7 @@ fn stored_images(main: &Path, file: &Container) -> Vec<Images> {
                 colour: colour.map(|c| crate::png::encode(&c)),
                 normal: normals.as_ref().and_then(|p| preview_png(p, true)),
                 roughness: surface_png(roughness.as_deref(), metal.as_deref(), 0),
+                name: material.attribute("Name").map(String::from),
                 ..Images::default()
             }
         })
@@ -1758,6 +2427,16 @@ pub struct ConvertOptions {
     /// A folder that holds a layer library (layer files under `materials/layers`). With
     /// one, each textured material becomes a layered material built from those layers.
     pub layers: Option<PathBuf>,
+    /// Source material files (`.mtl`). With them, each material of the written material
+    /// file is replaced by the sub-material of the same name from the first source that has
+    /// it, with all its textures and settings, keeping the mesh's order.
+    pub materials: Vec<PathBuf>,
+    /// A skinned body (`.skin`) to put under a skinned model, such as armour made without
+    /// one: it joins the model's mesh, each vertex carried from where the body's skeleton
+    /// holds its bones to where the model's holds them. It must hang only on bones the
+    /// model's skeleton has, by name. Its material file gives its sub-materials, after
+    /// `materials`.
+    pub body: Option<PathBuf>,
 }
 
 /// The files of a skinned model at another size: mesh, bones and animation travel all
@@ -1831,6 +2510,287 @@ fn write_tall(
 fn folder_prefix(folder: Option<&str>) -> String {
     let parts: Vec<&str> = folder.unwrap_or("").split(['/', '\\']).filter(|p| !p.is_empty()).collect();
     if parts.is_empty() { String::new() } else { format!("{}/", parts.join("/")) }
+}
+
+/// A material file for a mesh made from source material files: for each sub-material of the
+/// mesh's own material file, in its order (the order the mesh's triangles number them in),
+/// the sub-material of the same name (case aside) from the first of `sources` that has one,
+/// with all its textures and settings. A name no source has keeps the mesh's own entry and is
+/// listed. Written to `out`, as binary XML.
+pub fn material_from(mesh: &Path, out: &Path, sources: &[PathBuf]) -> io::Result<Vec<String>> {
+    let bad = |path: &Path, m: String| io::Error::new(io::ErrorKind::InvalidData, format!("{}: {m}", path.display()));
+    let bytes = fs::read(mesh).map_err(|e| bad(mesh, e.to_string()))?;
+    let main = Container::parse(&bytes).map_err(|e| bad(mesh, e.to_string()))?;
+    let (own_path, own) = stored_materials(mesh, &main).ok_or_else(|| bad(mesh, "its material file was not found beside it or under a folder above it".to_string()))?;
+    let mut trees = Vec::new();
+    for source in sources {
+        let data = fs::read(source).map_err(|e| bad(source, e.to_string()))?;
+        trees.push((source, crate::xmlb::parse_any(&data).map_err(|e| bad(source, e.to_string()))?));
+    }
+    let sources: Vec<(String, crate::xmlb::Element)> = trees.into_iter().map(|(p, tree)| (p.display().to_string(), tree)).collect();
+    let (tree, picked, missing) = pick_materials(&own, &sources);
+    let mut lines = vec![format!("{}: material file {}", mesh.display(), own_path.display())];
+    lines.extend(picked);
+    if let Some(parent) = out.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(out, crate::xmlb::write(&tree))?;
+    lines.push(format!("wrote {} with {} sub-materials, {} taken from the sources{}", out.display(), sub_materials(&tree).len(), sub_materials(&tree).len() - missing.len(), if missing.is_empty() { String::new() } else { format!("; not found: {}", missing.join(", ")) }));
+    Ok(lines)
+}
+
+/// The bones of skinned meshes worn together that can be seen from outside through gaps in
+/// them, one line each, most first. The meshes after the first are carried onto the first
+/// one's skeleton by their bones' names, as `--body` does.
+pub fn see_through(skins: &[PathBuf]) -> io::Result<Vec<String>> {
+    let bad = |path: &Path, m: String| io::Error::new(io::ErrorKind::InvalidData, format!("{}: {m}", path.display()));
+    let first = skins.first().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "no meshes named"))?;
+    let (mut together, _, _) = read_parts_skin(first)?;
+    for skin in &skins[1..] {
+        let (read, _, _) = read_parts_skin(skin)?;
+        crate::parts::add(&mut together, &read, &read.mesh, true).map_err(|e| bad(skin, e))?;
+    }
+    let (looked, gaps) = crate::examine::see_through(&[&together.mesh], &together.skeleton);
+    let verdict = if looked > 0 && gaps.len() as f32 >= crate::examine::GAPPY * looked as f32 { "; that many suggests a worn mesh with no body under it" } else { "" };
+    let mut lines = vec![format!(
+        "{} meshes, {} triangles: {} of the {looked} bones looked from are seen through gaps{verdict}",
+        skins.len(),
+        together.mesh.parts.iter().map(|p| p.indices.len() / 3).sum::<usize>(),
+        gaps.len()
+    )];
+    for g in gaps {
+        lines.push(format!("{}: seen through gaps from {:.1}% of directions, mostly {}", g.bone, g.share * 100.0, g.toward));
+    }
+    Ok(lines)
+}
+
+/// The mesh's own material file with each sub-material replaced by the one of the same name
+/// (case aside) from the first source that has it, in the own file's order; the lines say
+/// where each came from, and the names no source has are kept as they were and returned.
+fn pick_materials(own: &crate::xmlb::Element, sources: &[(String, crate::xmlb::Element)]) -> (crate::xmlb::Element, Vec<String>, Vec<String>) {
+    let mut lines = Vec::new();
+    let mut list = Vec::new();
+    let mut missing = Vec::new();
+    for (number, mine) in sub_materials(own).into_iter().enumerate() {
+        let name = mine.attribute("Name").unwrap_or("").to_string();
+        let found = sources.iter().find_map(|(source, tree)| sub_materials(tree).into_iter().find(|m| m.attribute("Name").is_some_and(|n| n.eq_ignore_ascii_case(&name))).map(|m| (source, m.clone())));
+        match found {
+            Some((source, element)) => {
+                lines.push(format!("  {number} {name}: from {source}"));
+                list.push(element);
+            }
+            None => {
+                lines.push(format!("  {number} {name}: no source has it; kept as the mesh's material file has it"));
+                missing.push(name);
+                list.push(mine.clone());
+            }
+        }
+    }
+    let mut tree = own.clone();
+    match tree.children.iter_mut().find(|c| c.tag.eq_ignore_ascii_case("SubMaterials")) {
+        Some(sub) => sub.children = list,
+        None => tree = list.into_iter().next().unwrap_or(tree),
+    }
+    (tree, lines, missing)
+}
+
+/// The helper nodes of a static mesh (`.cgf`): points such as grips that the game finds by
+/// name, without geometry (node kind 3).
+fn helper_lines(tree: &NodeTree) -> Vec<String> {
+    tree.nodes
+        .iter()
+        .filter(|n| n.kind == 3)
+        .map(|n| {
+            let m = n.node_to_world;
+            format!("helper {} at {:.4} {:.4} {:.4} under {}", n.name, m[3], m[7], m[11], n.parent.and_then(|p| tree.nodes.get(p as usize)).map_or("nothing", |p| p.name.as_str()))
+        })
+        .collect()
+}
+
+/// List a static mesh's helper nodes, or add, replace and remove them as `list` says and
+/// write the result to `out` (its `.cgfm` copied beside it). Lines of the list:
+///
+/// ```text
+/// <name> <x> <y> <z> [<forward> <right> <left turn>]   a helper at a place in the model,
+///                                                     in metres, turned in degrees
+/// <name> from <other.cgf> [<its name>]                 a helper as another model has it
+/// -<name>                                              take a helper away
+/// ```
+///
+/// A helper hangs on the model's first node. One of the same name is replaced.
+pub fn helpers(model: &Path, list: Option<&Path>, out: Option<&Path>) -> io::Result<Vec<String>> {
+    let bad = |path: &Path, m: String| io::Error::new(io::ErrorKind::InvalidData, format!("{}: {m}", path.display()));
+    let read_tree = |path: &Path| -> io::Result<(Container, NodeTree)> {
+        let bytes = fs::read(path).map_err(|e| bad(path, e.to_string()))?;
+        let file = Container::parse(&bytes).map_err(|e| bad(path, e.to_string()))?;
+        let c = file.find(chunk::NODE_MESH_COMBOS).ok_or_else(|| bad(path, "no node tree: not a static mesh".to_string()))?;
+        let tree = NodeTree::parse(&c.data).map_err(|e| bad(path, e.to_string()))?;
+        Ok((file, tree))
+    };
+    let (mut file, mut tree) = read_tree(model)?;
+    let (Some(list), Some(out)) = (list, out) else {
+        let mut lines = vec![format!("{}: {} nodes", model.display(), tree.nodes.len())];
+        lines.extend(helper_lines(&tree));
+        return Ok(lines);
+    };
+    let folder = list.parent().unwrap_or(Path::new("."));
+    let shape = tree.nodes.iter().position(|n| n.kind == 3).map(|h| tree.nodes[h].clone());
+    let mut lines = Vec::new();
+    for (number, line) in fs::read_to_string(list)?.lines().enumerate() {
+        let at = |m: String| bad(list, format!("line {}: {m}", number + 1));
+        let words: Vec<String> = plan_words(line);
+        if words.is_empty() || words[0].starts_with('#') {
+            continue;
+        }
+        if let Some(name) = words[0].strip_prefix('-') {
+            let before = tree.nodes.len();
+            remove_node(&mut tree, name);
+            if tree.nodes.len() == before {
+                return Err(at(format!("there is no helper named {name}")));
+            }
+            lines.push(format!("took away {name}"));
+            continue;
+        }
+        let name = words[0].clone();
+        let (local, world) = if words.get(1).map(String::as_str) == Some("from") {
+            let other = folder.join(words.get(2).ok_or_else(|| at("from needs a model".to_string()))?);
+            let theirs = words.get(3).cloned().unwrap_or_else(|| name.clone());
+            let (_, other_tree) = read_tree(&other)?;
+            let node = other_tree.nodes.iter().find(|n| n.kind == 3 && n.name.eq_ignore_ascii_case(&theirs)).ok_or_else(|| at(format!("{} has no helper named {theirs}", other.display())))?;
+            (node.world_to_node, node.node_to_world)
+        } else {
+            let n: Vec<f32> = words[1..].iter().map(|w| w.parse::<f32>().map_err(|_| at(format!("{w} is not a number")))).collect::<io::Result<_>>()?;
+            if n.len() != 3 && n.len() != 6 {
+                return Err(at("a helper needs x y z, and may have forward right left-turn".to_string()));
+            }
+            let q = if n.len() == 6 { crate::author::leaned_turn([n[3], n[4], n[5]]) } else { [0.0, 0.0, 0.0, 1.0] };
+            let [x, y, z, w] = q;
+            let r = [
+                [1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y - w * z), 2.0 * (x * z + w * y)],
+                [2.0 * (x * y + w * z), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z - w * x)],
+                [2.0 * (x * z - w * y), 2.0 * (y * z + w * x), 1.0 - 2.0 * (x * x + y * y)],
+            ];
+            let m = [r[0][0], r[0][1], r[0][2], n[0], r[1][0], r[1][1], r[1][2], n[1], r[2][0], r[2][1], r[2][2], n[2]];
+            (m, m)
+        };
+        remove_node(&mut tree, &name);
+        // Laid out as the game's own helpers are (a carryable prop's grips).
+        let head: [u8; 32] = std::array::from_fn(|i| [0x00, 0x00, 0x80, 0xBF, 0x00, 0x00, 0x80, 0xBF, 0, 0, 0, 0, 0x00, 0x00, 0x80, 0xBF, 0x00, 0x00, 0x80, 0xBF, 0, 0, 0, 0, 0x00, 0x01, 0, 0, 0, 0, 0, 0][i]);
+        let mut tail = [0u8; 32];
+        tail[24..32].copy_from_slice(&[0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x80, 0x3F]);
+        let node = crate::nodes::Node {
+            name: name.clone(),
+            head: shape.as_ref().map_or(head, |s| s.head),
+            world_to_node: local,
+            node_to_world: world,
+            scale: [0.0; 3],
+            id: crate::crc::crc32(name.as_bytes()),
+            unknown: 0xFFFF,
+            parent: Some(0),
+            kind: 3,
+            box_min: [0.0; 3],
+            box_max: [0.0; 3],
+            tail: shape.as_ref().map_or(tail, |s| s.tail),
+        };
+        tree.nodes.push(node);
+        tree.indices = (0..tree.nodes.len() as u16).filter(|&i| tree.nodes[i as usize].kind == 3).collect();
+        tree.h6 = tree.nodes.len() as u32;
+        lines.push(format!("helper {name} at {:.4} {:.4} {:.4}", world[3], world[7], world[11]));
+    }
+    let data = tree.write();
+    if NodeTree::parse(&data).map_err(|e| bad(out, e.to_string()))? != tree {
+        return Err(bad(out, "the node tree does not read back the same".to_string()));
+    }
+    for c in file.chunks.iter_mut().filter(|c| c.kind == chunk::NODE_MESH_COMBOS) {
+        c.data = data.clone();
+    }
+    if let Some(parent) = out.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(out, file.write())?;
+    let (mut from, mut to) = (model.as_os_str().to_owned(), out.as_os_str().to_owned());
+    from.push("m");
+    to.push("m");
+    if Path::new(&from).is_file() {
+        fs::copy(&from, &to)?;
+    }
+    lines.extend(helper_lines(&tree));
+    lines.push(format!("wrote {} and its .cgfm", out.display()));
+    Ok(lines)
+}
+
+/// Take a helper node away by name, renumbering the parents and the helper list.
+fn remove_node(tree: &mut NodeTree, name: &str) {
+    while let Some(at) = tree.nodes.iter().position(|n| n.kind == 3 && n.name.eq_ignore_ascii_case(name)) {
+        tree.nodes.remove(at);
+        for n in &mut tree.nodes {
+            n.parent = n.parent.map(|p| if p as usize > at { p - 1 } else { p });
+        }
+        tree.indices = (0..tree.nodes.len() as u16).filter(|&i| tree.nodes[i as usize].kind == 3).collect();
+        tree.h6 = tree.nodes.len() as u32;
+    }
+}
+
+/// Check a skeleton file against skinned meshes bound to it: each bone that rests at
+/// another place under its parent, or turned otherwise, than a mesh was bound to it (more
+/// than 1 mm or about 0.5 degree) is listed, worst first, with whether the skeleton's own
+/// clips (`own_clips`) key it. Clips that do not key such a bone pull the mesh out of shape
+/// (forearms and shoulders, typically), so a copy of the skeleton file with each such bone
+/// resting where the meshes were bound is written to `out` when any is found.
+pub fn check_skeleton(skeleton_file: &Path, out: &Path, skins: &[PathBuf], own_clips: Option<&Path>) -> io::Result<Vec<String>> {
+    let bad = |path: &Path, m: String| io::Error::new(io::ErrorKind::InvalidData, format!("{}: {m}", path.display()));
+    let original = read_skeleton(skeleton_file)?;
+    let keyed: Vec<u32> = match own_clips {
+        Some(folder) => {
+            let mut ids: Vec<u32> = own_motions(folder)?.iter().flat_map(|m| m.bones.iter().map(|b| b.bone)).collect();
+            ids.sort_unstable();
+            ids.dedup();
+            ids
+        }
+        None => Vec::new(),
+    };
+    let mut full = original.clone();
+    let mut settled: Vec<u32> = Vec::new();
+    let mut lines = Vec::new();
+    for skin in skins {
+        let bind = read_skeleton(skin)?;
+        let (next, held) = crate::reshape::bound(&full, &bind, &settled);
+        let mut found: Vec<(f32, String)> = held
+            .iter()
+            .filter_map(|keys| {
+                let b = full.bones.iter().position(|x| x.controller_id == keys.bone)?;
+                let (was, now) = (&full.bones[b].local, &next.bones[b].local);
+                let apart = (0..3).map(|k| (was.position[k] - now.position[k]).powi(2)).sum::<f32>().sqrt();
+                let dot: f32 = (0..4).map(|k| was.rotation[k] * now.rotation[k]).sum();
+                let turned = 2.0 * dot.abs().min(1.0).acos().to_degrees();
+                let own = if own_clips.is_none() { "" } else if keyed.contains(&keys.bone) { ", keyed by the own clips" } else { ", not keyed by the own clips" };
+                Some((apart * 100.0 + turned, format!("  {}: {:.1} mm and {:.1} degrees from where the mesh is bound{own}", full.bones[b].name, apart * 1000.0, turned)))
+            })
+            .collect();
+        found.sort_by(|a, b| b.0.total_cmp(&a.0));
+        lines.push(format!("{}: {} of its {} bones rest otherwise in the skeleton file than the mesh is bound to them", skin.display(), found.len(), bind.bones.len()));
+        lines.extend(found.into_iter().map(|(_, l)| l));
+        settled.extend(bind.bones.iter().map(|b| b.controller_id));
+        full = next;
+    }
+    let moved = full.bones.iter().zip(&original.bones).filter(|(a, b)| a.local != b.local).count();
+    if moved == 0 {
+        lines.push("the skeleton file rests every bone where the meshes are bound; no copy is written".to_string());
+        return Ok(lines);
+    }
+    let mut container = Container::parse(&fs::read(skeleton_file)?).map_err(|e| bad(skeleton_file, e.to_string()))?;
+    for c in container.chunks.iter_mut().filter(|c| c.kind == chunk::COMPILED_BONES) {
+        c.data = full.write();
+    }
+    if let Some(parent) = out.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(out, container.write())?;
+    if read_skeleton(out)?.bones != full.bones {
+        return Err(bad(out, "the corrected skeleton does not read back the same".to_string()));
+    }
+    lines.push(format!("wrote {} with {moved} bones resting where the meshes are bound and every other bone as the original rests it", out.display()));
+    Ok(lines)
 }
 
 /// The bones of a skeleton or skinned mesh file.
@@ -1929,6 +2889,13 @@ pub fn map_bones(input: &Path, skeleton: &Path, out: &Path, collection: Option<&
 pub fn convert(input: &Path, out_dir: &Path, options: &ConvertOptions) -> io::Result<Converted> {
     let bad = |m: String| io::Error::new(io::ErrorKind::InvalidData, m);
     let (mut model, unread) = read_model(input, options.collection.as_deref())?;
+    // The source material files are read first, so a bad one stops the run before any file
+    // is written.
+    let mut material_sources = Vec::new();
+    for source in &options.materials {
+        let data = fs::read(source).map_err(|e| bad(format!("{}: {e}", source.display())))?;
+        material_sources.push((source.display().to_string(), crate::xmlb::parse_any(&data).map_err(|e| bad(format!("{}: {e}", source.display())))?));
+    }
     // A collection gives the files its own name; any other source gives the file's.
     let stem = match &options.collection {
         Some(name) if input.extension().is_some_and(|e| e.eq_ignore_ascii_case("blend")) => clean_name(name).to_ascii_lowercase(),
@@ -1995,6 +2962,49 @@ pub fn convert(input: &Path, out_dir: &Path, options: &ConvertOptions) -> io::Re
     }
     // The height asked for, against how tall the model stands now.
     let stands = model.mesh.positions.iter().map(|p| p[2]).fold(0.0f32, f32::max);
+    // A body under the model, joined before any scaling so every set written has it.
+    if let Some(body) = &options.body {
+        let skeleton = model.skeleton.clone().ok_or_else(|| bad(format!("{}: a body goes under a skinned model, and this one has no skin", input.display())))?;
+        let (read, _, found) = read_parts_skin(body)?;
+        let mut to = crate::parts::Skin { mesh: std::mem::take(&mut model.mesh), skeleton, materials: model.materials.clone() };
+        // A skin lists only the bones it hangs on, so a body may bring bones the model does
+        // not use. With a skeleton file named they are taken from it, where it holds them,
+        // and the body is carried onto them; a bone it lacks is refused.
+        if let Some(path) = &options.skeleton {
+            let whole = read_skeleton(path)?;
+            let names: Vec<&str> = read.skeleton.bones.iter().map(|b| b.name.as_str()).collect();
+            crate::parts::take_bones(&mut to.skeleton, &whole, &names);
+        }
+        let added = crate::parts::add(&mut to, &read, &read.mesh, true).map_err(|e| bad(format!("{}: {e}", body.display())))?;
+        if !added.bones.is_empty() {
+            match &options.skeleton {
+                Some(path) => {
+                    return Err(bad(format!(
+                        "{}: the body hangs on bones {} lacks ({}); put it on that skeleton first with reshape",
+                        body.display(),
+                        path.display(),
+                        added.bones.join(", ")
+                    )));
+                }
+                None => warnings.push(format!("the body brought {} bones the model did not hang on, placed as its skeleton has them: {}", added.bones.len(), added.bones.join(", "))),
+            }
+        }
+        model.mesh = to.mesh;
+        model.skeleton = Some(to.skeleton);
+        model.materials = to.materials;
+        model.images.resize(model.materials.len(), Images::default());
+        if let Some((path, tree)) = found {
+            material_sources.push((path.display().to_string(), tree));
+        }
+        warnings.push(format!(
+            "put the body {} under the model: {} vertices and {} triangles, carried up to {:.3} m from its skeleton's bones to the model's{}",
+            body.display(),
+            added.vertices,
+            added.triangles,
+            added.moved,
+            if added.moved > 0.02 { "; that far means the skeletons hold some bones in other places, which bends the body: check-skeleton compares a skeleton with the meshes worn on it" } else { "" }
+        ));
+    }
     let mut grow = None;
     if let Some(height) = options.height {
         if !(height > 0.0 && height.is_finite()) || stands <= 1e-4 {
@@ -2023,6 +3033,33 @@ pub fn convert(input: &Path, out_dir: &Path, options: &ConvertOptions) -> io::Re
                 key.1 = key.1.map(|v| v * factor);
             }
             warnings.push(format!("scaled by {factor:.3}, bones and all, to stand {height} m (it stood {stands:.3} m)"));
+        }
+    }
+    // A source's own vertex colours keep their red, green and blue; the alpha becomes each
+    // part's sub-material number, which layered materials read (a mesh without colours gets
+    // it when it is laid out).
+    if !model.mesh.colors.is_empty() {
+        let mut laid = crate::build::prepare(&model.mesh).map_err(|e| bad(e.message))?;
+        let replaced = crate::build::alpha_from_material(&mut laid);
+        if replaced > 0 {
+            warnings.push(format!(
+                "{replaced} vertices had an alpha of their own; it is replaced by their sub-material's number (255 less it), which layered materials read"
+            ));
+        }
+        model.mesh = laid;
+    }
+    // Gaps that show the inside of a worn model from outside.
+    if let Some(skeleton) = &model.skeleton {
+        let (looked, gaps) = crate::examine::see_through(&[&model.mesh], skeleton);
+        if looked > 0 && gaps.len() as f32 >= crate::examine::GAPPY * looked as f32 {
+            let list: Vec<String> = gaps.iter().take(8).map(|g| format!("{} ({:.0}%, mostly {})", g.bone, g.share * 100.0, g.toward)).collect();
+            let more = if gaps.len() > 8 { format!(" and {} more", gaps.len() - 8) } else { String::new() };
+            let hint = if options.body.is_some() { "" } else { "; if this is armour or clothing without a body, put one under it with --body <body.skin> (a body on the same skeleton; reshape puts one made for another skeleton on it)" };
+            warnings.push(format!(
+                "the inside shows from outside through gaps at {} of the {looked} bones looked from (share of directions, square to the bone): {}{more}{hint}",
+                gaps.len(),
+                list.join(", ")
+            ));
         }
     }
     // A model with a skin becomes a skinned mesh pair; any other becomes a static one.
@@ -2121,7 +3158,15 @@ pub fn convert(input: &Path, out_dir: &Path, options: &ConvertOptions) -> io::Re
     ];
     fs::write(&paths[0], &main)?;
     fs::write(&paths[1], &companion)?;
-    fs::write(&paths[2], crate::xmlb::write(&crate::build::material_file(&specs)))?;
+    let mut material_tree = crate::build::material_file(&specs);
+    if !material_sources.is_empty() {
+        let (tree, _, missing) = pick_materials(&material_tree, &material_sources);
+        material_tree = tree;
+        if !missing.is_empty() && !options.materials.is_empty() {
+            warnings.push(format!("no source material file has {}; written as made from the model", missing.join(", ")));
+        }
+    }
+    fs::write(&paths[2], crate::xmlb::write(&material_tree))?;
 
     // Read the companion back from disk and compare it with the source, laid out the same way.
     let source = crate::build::prepare(&model.mesh).map_err(|e| bad(e.message))?;
@@ -2827,6 +3872,246 @@ fn collect(dir: &Path, out: &mut Vec<PathBuf>) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn materials_are_taken_from_the_sources_in_the_mesh_order() {
+        let own = crate::xmlb::parse_text(r#"<Material MtlFlags="524544"><SubMaterials><Material Name="Mouth_M" Shader="Illum"/><Material Name="body_m" Shader="Illum"/><Material Name="extra" Shader="Illum"/></SubMaterials></Material>"#).unwrap();
+        let body = crate::xmlb::parse_text(r#"<Material><SubMaterials><Material Name="eyes"/><Material Name="BODY_M" Shader="HumanSkin"><Textures><Texture Map="Diffuse" File="b.dds"/></Textures></Material></SubMaterials></Material>"#).unwrap();
+        let head = crate::xmlb::parse_text(r#"<Material><SubMaterials><Material Name="body_m" Shader="Wrong"/><Material Name="mouth_m" Shader="HumanSkin"/></SubMaterials></Material>"#).unwrap();
+        let (tree, lines, missing) = pick_materials(&own, &[("body.mtl".into(), body), ("head.mtl".into(), head)]);
+        let subs = sub_materials(&tree);
+        let names: Vec<&str> = subs.iter().map(|m| m.attribute("Name").unwrap()).collect();
+        assert_eq!(names, ["mouth_m", "BODY_M", "extra"]);
+        assert_eq!(subs[1].attribute("Shader"), Some("HumanSkin"), "the first source that has a name gives it");
+        assert_eq!(subs[1].children[0].children[0].attribute("File"), Some("b.dds"));
+        assert_eq!(subs[2].attribute("Shader"), Some("Illum"));
+        assert_eq!(tree.attribute("MtlFlags"), Some("524544"));
+        assert_eq!(missing, ["extra"]);
+        assert_eq!(lines[0], "  0 Mouth_M: from head.mtl");
+    }
+
+    /// A box from -half to +half about (0, 0, 1.2), all on bone 1, with its +x side left out
+    /// when `open`.
+    fn worn_box(half: f32, open: bool) -> Mesh {
+        let mut mesh = Mesh::default();
+        let mut indices = Vec::new();
+        for (axis, sign) in [(0, 1.0f32), (0, -1.0), (1, 1.0), (1, -1.0), (2, 1.0), (2, -1.0)] {
+            if open && axis == 0 && sign > 0.0 {
+                continue;
+            }
+            let (u, v) = ((axis + 1) % 3, (axis + 2) % 3);
+            let base = mesh.positions.len() as u32;
+            for (du, dv) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+                let mut p = [0.0, 0.0, 1.2];
+                p[axis] += sign * half;
+                p[u] += du * half;
+                p[v] += dv * half;
+                let mut n = [0.0; 3];
+                n[axis] = sign;
+                mesh.positions.push(p);
+                mesh.normals.push(n);
+                mesh.uvs.push([0.5, 0.5]);
+                mesh.joints.push([1, 0, 0, 0, 0, 0, 0, 0]);
+                mesh.weights.push([255, 0, 0, 0, 0, 0, 0, 0]);
+            }
+            // Wound to face outward on every side.
+            if sign > 0.0 {
+                indices.extend([base, base + 1, base + 2, base, base + 2, base + 3]);
+            } else {
+                indices.extend([base, base + 2, base + 1, base, base + 3, base + 2]);
+            }
+        }
+        // Enough flesh on the bone to be looked from, at the box's corners.
+        for k in 0..40 {
+            mesh.positions.push(mesh.positions[k % 4]);
+            mesh.normals.push(mesh.normals[k % 4]);
+            mesh.uvs.push([0.5, 0.5]);
+            mesh.joints.push([1, 0, 0, 0, 0, 0, 0, 0]);
+            mesh.weights.push([255, 0, 0, 0, 0, 0, 0, 0]);
+        }
+        mesh.parts.push(crate::mesh::Part { material: 0, node: 0, indices });
+        mesh
+    }
+
+    #[test]
+    fn open_armour_is_warned_of_and_a_body_closes_it() {
+        let at = |position: [f32; 3]| crate::skeleton::Transform { rotation: [0.0, 0.0, 0.0, 1.0], position };
+        let skeleton = Skeleton::from_world(&[("Root".to_string(), None, at([0.0, 0.0, 0.0])), ("Chest".to_string(), Some(0), at([0.0, 0.0, 1.2]))]).unwrap();
+        let folder = std::env::temp_dir().join(format!("3dtocgf_body_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&folder);
+        fs::create_dir_all(&folder).unwrap();
+        let armour = folder.join("armour.glb");
+        fs::write(&armour, crate::glb::to_glb(&worn_box(0.3, true), Some(&skeleton), "armour", &[], &[])).unwrap();
+        let files = crate::build::skin_files(&worn_box(0.25, false), &skeleton, "body").unwrap();
+        let body = folder.join("body.skin");
+        fs::write(&body, &files.main).unwrap();
+        fs::write(folder.join("body.skinm"), &files.companion).unwrap();
+        let mtl = crate::xmlb::parse_text(r#"<Material><SubMaterials><Material Name="skin_m" Shader="HumanSkin"/></SubMaterials></Material>"#).unwrap();
+        fs::write(folder.join("body.mtl"), crate::xmlb::write(&mtl)).unwrap();
+
+        let bare = convert(&armour, &folder.join("bare"), &ConvertOptions::default()).unwrap();
+        assert!(bare.warnings.iter().any(|w| w.starts_with("the inside shows from outside through gaps at 1 of the 1 bones") && w.contains("Chest") && w.contains("right (+x)") && w.contains("--body")), "{:?}", bare.warnings);
+
+        let options = ConvertOptions { body: Some(body.clone()), ..ConvertOptions::default() };
+        let worn = convert(&armour, &folder.join("worn"), &options).unwrap();
+        assert!(!worn.warnings.iter().any(|w| w.contains("through gaps")), "{:?}", worn.warnings);
+        assert!(worn.warnings.iter().any(|w| w.starts_with("put the body") && w.contains("carried up to 0.000 m")), "{:?}", worn.warnings);
+        assert_eq!(worn.materials, 2);
+        let written = crate::xmlb::parse_any(&fs::read(folder.join("worn").join("armour.mtl")).unwrap()).unwrap();
+        let subs = sub_materials(&written);
+        assert_eq!(subs[1].attribute("Name"), Some("skin_m"));
+        assert_eq!(subs[1].attribute("Shader"), Some("HumanSkin"), "the body's own material file gives its sub-material");
+        let (_, gaps) = crate::examine::see_through(&[&read_parts_skin(&folder.join("worn").join("armour.skin")).unwrap().0.mesh], &skeleton);
+        assert_eq!(gaps, []);
+
+        let _ = fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn a_statue_is_put_back_on_its_skeleton() {
+        let at = |position: [f32; 3]| crate::skeleton::Transform { rotation: [0.0, 0.0, 0.0, 1.0], position };
+        let skeleton = Skeleton::from_world(&[("Hips".to_string(), None, at([0.0, 0.0, 1.0])), ("Arm".to_string(), Some(0), at([0.3, 0.0, 1.4]))]).unwrap();
+        // A skinned arm: a grid of points from the shoulder out along +x, each with its own
+        // texture coordinates, on Arm (the first column shared with Hips).
+        let mut arm = Mesh::default();
+        let (cols, rows) = (8usize, 4usize);
+        for c in 0..cols {
+            for r in 0..rows {
+                let a = r as f32 / rows as f32 * std::f32::consts::TAU;
+                arm.positions.push([0.3 + 0.05 * c as f32, 0.05 * a.cos(), 1.4 + 0.05 * a.sin()]);
+                arm.normals.push([0.0, a.cos(), a.sin()]);
+                arm.uvs.push([c as f32 / 16.0, r as f32 / 16.0]);
+                arm.joints.push([1, 0, 0, 0, 0, 0, 0, 0]);
+                arm.weights.push(if c == 0 { [128, 127, 0, 0, 0, 0, 0, 0] } else { [255, 0, 0, 0, 0, 0, 0, 0] });
+                if c == 0 {
+                    arm.joints.last_mut().unwrap()[1] = 0;
+                }
+            }
+        }
+        let mut indices = Vec::new();
+        for c in 0..cols - 1 {
+            for r in 0..rows {
+                let (a, b, d, e) = (c * rows + r, c * rows + (r + 1) % rows, (c + 1) * rows + r, (c + 1) * rows + (r + 1) % rows);
+                indices.extend([a, b, e, a, e, d].map(|i| i as u32));
+            }
+        }
+        arm.parts.push(crate::mesh::Part { material: 0, node: 0, indices });
+        let folder = std::env::temp_dir().join(format!("3dtocgf_rig_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&folder);
+        fs::create_dir_all(&folder).unwrap();
+        let files = crate::build::skin_files(&arm, &skeleton, "arm").unwrap();
+        fs::write(folder.join("arm.skin"), &files.main).unwrap();
+        fs::write(folder.join("arm.skinm"), &files.companion).unwrap();
+
+        // The statue: the arm raised 60 degrees about its joint, and a plate 2 cm above it
+        // (its own material, made at rest and raised with the arm).
+        let (s, c) = (30f32.to_radians().sin(), 30f32.to_radians().cos());
+        let raise = |p: [f32; 3]| {
+            let d = [p[0] - 0.3, p[1], p[2] - 1.4];
+            // 60 degrees about -y: +x turns towards +z.
+            let (s2, c2) = (2.0 * s * c, c * c - s * s);
+            [0.3 + c2 * d[0] - s2 * d[2], d[1], 1.4 + s2 * d[0] + c2 * d[2]]
+        };
+        let mut statue = arm.clone();
+        statue.joints.clear();
+        statue.weights.clear();
+        statue.positions = statue.positions.iter().map(|&p| raise(p)).collect();
+        let plate_rest = [[0.45, -0.03, 1.47], [0.55, -0.03, 1.47], [0.55, 0.03, 1.47], [0.45, 0.03, 1.47]];
+        let first = statue.positions.len() as u32;
+        for p in plate_rest {
+            statue.positions.push(raise(p));
+            statue.normals.push([0.0, 0.0, 1.0]);
+            statue.uvs.push([0.9, 0.9]);
+        }
+        statue.parts.push(crate::mesh::Part { material: 1, node: 0, indices: vec![first, first + 1, first + 2, first, first + 2, first + 3] });
+        let mut images = vec![crate::mesh::Images::default(); 2];
+        images[0].name = Some("skin".into());
+        images[1].name = Some("plate".into());
+        fs::write(folder.join("statue.glb"), crate::glb::to_glb(&statue, None, "statue", &images, &[])).unwrap();
+        fs::write(folder.join("plan.txt"), "skeleton arm.skin\nmatch skin with arm.skin\n").unwrap();
+
+        let lines = rig_statue(&folder.join("statue.glb"), &folder.join("plan.txt"), &folder.join("rigged.glb")).unwrap();
+        assert!(lines[0].contains("matched 32 of 32 vertices"), "{lines:?}");
+        let back = crate::gltf::parse(&fs::read(folder.join("rigged.glb")).unwrap()).unwrap();
+        assert_eq!(back.materials, ["skin", "plate"]);
+        let rigged = back.skeleton.unwrap();
+        assert_eq!(rigged.bones.iter().map(|b| b.name.as_str()).collect::<Vec<_>>(), ["Hips", "Arm"]);
+        // Every arm vertex is back where the skinned arm has it, and the plate where it was made.
+        let near = |p: [f32; 3], q: [f32; 3]| (0..3).map(|k| (p[k] - q[k]).powi(2)).sum::<f32>().sqrt();
+        for p in &arm.positions {
+            assert!(back.mesh.positions.iter().any(|q| near(*p, *q) < 1e-4), "{p:?}");
+        }
+        for p in plate_rest {
+            let found = back.mesh.positions.iter().enumerate().map(|(i, q)| (near(p, *q), i)).fold((f32::MAX, 0), |a, b| if b.0 < a.0 { b } else { a });
+            assert!(found.0 < 1e-3, "{p:?} {found:?}");
+            let (j, w) = (back.mesh.joints[found.1], back.mesh.weights[found.1]);
+            assert_eq!((j[0], w[0]), (1, 255), "the plate hangs on Arm");
+        }
+        let _ = fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn grip_helpers_are_added_turned_copied_and_taken_away() {
+        let mesh = Mesh {
+            positions: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+            normals: vec![[0.0, 0.0, 1.0]; 3],
+            uvs: vec![[0.0, 0.0]; 3],
+            parts: vec![crate::mesh::Part { material: 0, node: 0, indices: vec![0, 1, 2] }],
+            ..Mesh::default()
+        };
+        let files = crate::build::static_files(&mesh, "keg", "keg").unwrap();
+        let folder = std::env::temp_dir().join(format!("3dtocgf_helpers_{}", std::process::id()));
+        fs::create_dir_all(&folder).unwrap();
+        let (model, list, out, again) = (folder.join("keg.cgf"), folder.join("grips.txt"), folder.join("out.cgf"), folder.join("again.cgf"));
+        fs::write(&model, &files.main).unwrap();
+        fs::write(folder.join("keg.cgfm"), &files.companion).unwrap();
+        fs::write(&list, "# grips\ngrip_right_1 0.1 0.2 0.3 0 0 90\ngrip_left_1 -0.1 0.2 0.3\n").unwrap();
+        let lines = helpers(&model, Some(&list), Some(&out)).unwrap();
+        assert!(lines.contains(&"helper grip_left_1 at -0.1000 0.2000 0.3000 under keg".to_string()), "{lines:?}");
+        assert!(folder.join("out.cgfm").is_file());
+        let tree = NodeTree::parse(&Container::parse(&fs::read(&out).unwrap()).unwrap().find(chunk::NODE_MESH_COMBOS).unwrap().data).unwrap();
+        assert_eq!((tree.nodes.len(), tree.h6, tree.indices.clone()), (3, 3, vec![1, 2]));
+        // Turned 90 to the left: the helper's x axis points along +y.
+        let m = tree.nodes[1].node_to_world;
+        assert!((m[4] - 1.0).abs() < 1e-5 && m[0].abs() < 1e-5 && (m[3] - 0.1).abs() < 1e-6, "{m:?}");
+        assert_eq!((tree.nodes[1].kind, tree.nodes[1].parent, tree.nodes[1].world_to_node), (3, Some(0), m));
+        // Copied from that model, and one taken away.
+        fs::write(&list, "-grip_left_1\nhandle from out.cgf grip_right_1\n").unwrap();
+        helpers(&out, Some(&list), Some(&again)).unwrap();
+        let tree = NodeTree::parse(&Container::parse(&fs::read(&again).unwrap()).unwrap().find(chunk::NODE_MESH_COMBOS).unwrap().data).unwrap();
+        let names: Vec<&str> = tree.nodes.iter().map(|n| n.name.as_str()).collect();
+        assert_eq!(names, ["keg", "grip_right_1", "handle"]);
+        assert_eq!(tree.nodes[2].node_to_world, m);
+        assert!(helpers(&out, Some(&{ fs::write(&list, "-nothing\n").unwrap(); list.clone() }), Some(&again)).unwrap_err().to_string().contains("no helper named nothing"));
+        fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn a_helper_bone_resting_away_from_the_bind_is_found_and_put_back() {
+        use crate::skeleton::Transform;
+        let at = |position: [f32; 3]| Transform { rotation: [0.0, 0.0, 0.0, 1.0], position };
+        let file = |bones: &[(&str, Option<u32>, [f32; 3])]| {
+            let list: Vec<(String, Option<u32>, Transform)> = bones.iter().map(|(n, p, w)| (n.to_string(), *p, at(*w))).collect();
+            let skeleton = Skeleton::from_world(&list).unwrap();
+            Container { version: crate::container::VERSION, chunks: vec![crate::container::Chunk { kind: chunk::COMPILED_BONES, version: 0x900, offset: 0, data: skeleton.write() }] }.write()
+        };
+        let folder = std::env::temp_dir().join(format!("3dtocgf_check_skeleton_{}", std::process::id()));
+        fs::create_dir_all(&folder).unwrap();
+        let (chr, skin, out) = (folder.join("a.chr"), folder.join("a.skin"), folder.join("fixed.chr"));
+        // The skeleton file rests the helper 10 cm from its parent; the mesh was bound with it 2 cm off.
+        fs::write(&chr, file(&[("Hips", None, [0.0, 0.0, 1.0]), ("Spine", Some(0), [0.0, 0.0, 1.2]), ("Pec_helper", Some(1), [0.1, 0.0, 1.2])])).unwrap();
+        fs::write(&skin, file(&[("Hips", None, [0.0, 0.0, 1.0]), ("Spine", Some(0), [0.0, 0.0, 1.2]), ("Pec_helper", Some(1), [0.02, 0.0, 1.2])])).unwrap();
+        let lines = check_skeleton(&chr, &out, &[skin.clone()], None).unwrap();
+        assert!(lines[0].ends_with("1 of its 3 bones rest otherwise in the skeleton file than the mesh is bound to them"), "{lines:?}");
+        assert_eq!(lines[1], "  Pec_helper: 80.0 mm and 0.0 degrees from where the mesh is bound");
+        let fixed = read_skeleton(&out).unwrap();
+        assert!((fixed.bones[2].world.position[0] - 0.02).abs() < 1e-6);
+        // The corrected copy checks clean and writes nothing more.
+        let again = check_skeleton(&out, &folder.join("again.chr"), &[skin], None).unwrap();
+        assert_eq!(again.last().unwrap(), "the skeleton file rests every bone where the meshes are bound; no copy is written");
+        assert!(!folder.join("again.chr").exists());
+        fs::remove_dir_all(&folder).unwrap();
+    }
 
     #[test]
     fn a_surface_colour_splits_by_its_metal_share_and_joins_back() {
